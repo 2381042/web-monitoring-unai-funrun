@@ -33,7 +33,7 @@ import {
   Moon,
 } from 'lucide-react';
 import { Checkpoint, EventData, Incident, Volunteer } from '../types';
-import { DEFAULT_CHECKPOINTS } from '../utils/defaultCheckpoints';
+import { DEFAULT_CHECKPOINTS, buildOrderedRoutePolyline } from '../utils/defaultCheckpoints';
 import { socket, API_BASE_URL } from '../socket';
 import { useTheme } from '../context/ThemeContext';
 
@@ -335,9 +335,13 @@ export default function CoordinatorDashboard() {
     };
 
     const onCheckpointUpdated = (updatedCp: Checkpoint) => {
-      setCheckpoints((prev) =>
-        prev.map((cp) => (cp.id === updatedCp.id ? updatedCp : cp))
-      );
+      setCheckpoints((prev) => {
+        const exists = prev.some((cp) => cp.id === updatedCp.id);
+        if (exists) {
+          return prev.map((cp) => (cp.id === updatedCp.id ? updatedCp : cp));
+        }
+        return [...prev, updatedCp];
+      });
     };
 
     const onNewIncident = (newInc: Incident) => {
@@ -405,34 +409,9 @@ export default function CoordinatorDashboard() {
     return incidents[0] || null;
   }, [incidents, selectedIncidentId]);
 
-  // Garis Rute (<Polyline />) Dinamis Mengikuti Urutan Lintasan:
-  // Pos 3 (Start) -> Simpang Marshal 1 -> Pos 1 -> Simpang Marshal 2 -> Simpang Marshal 3 -> Simpang Marshal 4 -> Simpang Marshal 5 -> Pos 2 -> Pos 3 (Finish)
+  // Garis Rute (<Polyline />) Dinamis Mengikuti Seluruh Titik Checkpoints Aktif (3 Pos Utama + Pos Marshal yang dibuat saat login)
   const dynamicRoutePositions = useMemo<[number, number][]>(() => {
-    if (!checkpoints || checkpoints.length === 0) return [];
-
-    const routeOrderPrefixes = [
-      'Pos 3',
-      'Simpang Marshal 1',
-      'Pos 1',
-      'Simpang Marshal 2',
-      'Simpang Marshal 3',
-      'Simpang Marshal 4',
-      'Simpang Marshal 5',
-      'Pos 2',
-      'Pos 3',
-    ];
-
-    const orderedCoords: [number, number][] = [];
-    for (const prefix of routeOrderPrefixes) {
-      const matched = checkpoints.find((cp) =>
-        cp.nama_pos.toLowerCase().startsWith(prefix.toLowerCase())
-      );
-      if (matched) {
-        orderedCoords.push([Number(matched.latitude), Number(matched.longitude)]);
-      }
-    }
-
-    return orderedCoords;
+    return buildOrderedRoutePolyline(checkpoints);
   }, [checkpoints]);
 
   // Posisi Tengah Peta (center) Dinamis Mengikuti Rata-Rata Koordinat Checkpoints Terbaru di Database
@@ -1272,9 +1251,13 @@ export default function CoordinatorDashboard() {
                   />
                 )}
 
-                {/* Render 8 Titik Checkpoints (3 Pos Utama & 5 Simpang Marshal) + 2 Lingkaran Konsentris */}
+                {/* Render Titik Checkpoints (3 Pos Utama & Pos Marshal Dinamis) + 2 Lingkaran Konsentris */}
                 {checkpoints.map((cp) => {
-                  const isMainPost = cp.radius_checkin === 50;
+                  const lowerName = cp.nama_pos.toLowerCase();
+                  const isMainPost =
+                    lowerName.startsWith('pos 1') ||
+                    lowerName.startsWith('pos 2') ||
+                    lowerName.startsWith('pos 3');
                   const shortLabel = cp.nama_pos.split(' (')[0];
                   return (
                     <React.Fragment key={cp.id}>

@@ -8,7 +8,7 @@ dotenv.config();
 const DEFAULT_DB_URL = 'postgresql://postgres:postgres123@localhost:5432/funrun_db';
 export const DATABASE_URL = process.env.DATABASE_URL || DEFAULT_DB_URL;
 
-/** Deteksi apakah URL database mengarah ke localhost / 127.0.0.1 atau ke Cloud (seperti Neon.tech / Render). */
+/** Deteksi apakah URL database mengarah ke localhost / 127.0.0.1 atau ke Cloud (seperti Neon.tech / Render / Railway). */
 export function isLocalDatabaseUrl(connectionString: string): boolean {
   try {
     const parsed = new URL(connectionString);
@@ -45,7 +45,6 @@ pool.on('error', (err) => {
 export const query = (text: string, params?: unknown[]) => pool.query(text, params);
 
 async function ensureDatabaseExists(): Promise<void> {
-  // Pada database cloud (Neon.tech), database sudah tersedia dari connection string
   if (!isLocalDb) return;
 
   try {
@@ -129,12 +128,14 @@ export async function initDatabase(): Promise<void> {
       }
     }
 
-    // Cek apakah tabel checkpoints masih kosong
-    const checkpointCountRes = await client.query('SELECT COUNT(*)::int AS count FROM checkpoints');
-    const checkpointCount: number = checkpointCountRes.rows[0].count;
+    // Cek apakah 3 Pos Utama sudah ada; hanya seed 3 Pos Utama (titik pos Marshal dibuat dinamis saat Marshal login/check-in)
+    const mainPostCountRes = await client.query(
+      `SELECT COUNT(*)::int AS count FROM checkpoints WHERE nama_pos LIKE 'Pos %'`
+    );
+    const mainPostCount: number = mainPostCountRes.rows[0].count;
 
-    if (checkpointCount === 0) {
-      const initialCheckpoints = [
+    if (mainPostCount === 0) {
+      const initialMainCheckpoints = [
         // 3 Pos Utama (Water Station dan Medis Pos): radius_checkin = 50, radius_monitoring = 100
         {
           nama_pos: 'Pos 1 (KM 3,31)',
@@ -160,50 +161,9 @@ export async function initDatabase(): Promise<void> {
           radius_checkin: 50,
           radius_monitoring: 100,
         },
-        // 5 Titik Persimpangan Marshal: radius_checkin = 30, radius_monitoring = 50
-        {
-          nama_pos: 'Simpang Marshal 1 (KM 1,20)',
-          kilometer: 1.20,
-          latitude: -6.804189,
-          longitude: 107.588176,
-          radius_checkin: 30,
-          radius_monitoring: 50,
-        },
-        {
-          nama_pos: 'Simpang Marshal 2 (KM 2,50)',
-          kilometer: 2.50,
-          latitude: -6.818847,
-          longitude: 107.586691,
-          radius_checkin: 30,
-          radius_monitoring: 50,
-        },
-        {
-          nama_pos: 'Simpang Marshal 3 (KM 4,10)',
-          kilometer: 4.10,
-          latitude: -6.818416,
-          longitude: 107.585828,
-          radius_checkin: 30,
-          radius_monitoring: 50,
-        },
-        {
-          nama_pos: 'Simpang Marshal 4 (KM 6,10)',
-          kilometer: 6.10,
-          latitude: -6.821511,
-          longitude: 107.580966,
-          radius_checkin: 30,
-          radius_monitoring: 50,
-        },
-        {
-          nama_pos: 'Simpang Marshal 5 (KM 6,80)',
-          kilometer: 6.80,
-          latitude: -6.820536,
-          longitude: 107.578028,
-          radius_checkin: 30,
-          radius_monitoring: 50,
-        },
       ];
 
-      for (const cp of initialCheckpoints) {
+      for (const cp of initialMainCheckpoints) {
         await client.query(
           `INSERT INTO checkpoints (id_event, nama_pos, kilometer, latitude, longitude, radius_checkin, radius_monitoring)
            VALUES ($1, $2, $3, $4, $5, $6, $7)`,
@@ -218,7 +178,34 @@ export async function initDatabase(): Promise<void> {
           ]
         );
       }
-      console.log('[DB] Seed awal 8 titik Checkpoints (3 Pos Utama & 5 Simpang Marshal) berhasil dimasukkan.');
+      console.log('[DB] Seed awal 3 Pos Utama berhasil dimasukkan (Pos Marshal akan dibuat dinamis saat Marshal check-in).');
+    }
+
+    // Bersihkan titik Simpang Marshal statis hasil seed lama ("Simpang Marshal X (KM Y)") yang tidak lagi dipakai
+    const legacyMarshalRes = await client.query(
+      `SELECT id FROM checkpoints WHERE nama_pos LIKE 'Simpang Marshal % (KM %)'`
+    );
+    if (legacyMarshalRes.rowCount && legacyMarshalRes.rowCount > 0) {
+      const legacyIds = legacyMarshalRes.rows.map((r) => r.id);
+      const fallbackMainPostRes = await client.query(
+        `SELECT id FROM checkpoints WHERE nama_pos LIKE 'Pos %' ORDER BY id ASC LIMIT 1`
+      );
+      if (fallbackMainPostRes.rows[0]) {
+        const fallbackCpId = fallbackMainPostRes.rows[0].id;
+        await client.query(
+          `UPDATE incidents SET id_checkpoint_terdekat = $1 WHERE id_checkpoint_terdekat = ANY($2::int[])`,
+          [fallbackCpId, legacyIds]
+        );
+      }
+      await client.query(
+        `UPDATE volunteers SET id_checkpoint = NULL WHERE id_checkpoint = ANY($1::int[])`,
+        [legacyIds]
+      );
+      await client.query(
+        `DELETE FROM checkpoints WHERE id = ANY($1::int[])`,
+        [legacyIds]
+      );
+      console.log(`[DB] Menghapus ${legacyIds.length} titik Simpang Marshal statis lama (kini dinamis saat Marshal login).`);
     }
 
     await client.query('COMMIT');
