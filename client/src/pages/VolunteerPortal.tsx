@@ -5,7 +5,6 @@ import L from 'leaflet';
 import {
   MapPin,
   ShieldAlert,
-  Radio,
   CheckCircle2,
   AlertTriangle,
   Clock,
@@ -19,6 +18,7 @@ import {
   RefreshCw,
   UserCheck,
   Lock,
+  BatteryCharging,
 } from 'lucide-react';
 import {
   Checkpoint,
@@ -29,7 +29,11 @@ import {
   VolunteerRole,
 } from '../types';
 import { calculateHaversineDistance } from '../utils/haversine';
+import { DEFAULT_CHECKPOINTS } from '../utils/defaultCheckpoints';
 import { socket, API_BASE_URL } from '../socket';
+import { useTheme } from '../context/ThemeContext';
+
+const DEFAULT_UNIFORM_PIN = '202601';
 
 // Konfigurasi ikon standar Leaflet agar tampil sempurna di Vite
 const incidentPinIcon = new L.DivIcon({
@@ -76,16 +80,19 @@ const INCIDENT_CATEGORIES: IncidentCategory[] = [
 ];
 
 export default function VolunteerPortal() {
-  // Data Inisialisasi dari Server
+  const { isDark, toggleTheme, setTheme } = useTheme();
+
+  // Data Inisialisasi dari Server (dengan fallback awal 8 titik Checkpoints agar dropdown tidak pernah kosong)
   const [eventData, setEventData] = useState<EventData | null>(null);
-  const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
+  const [checkpoints, setCheckpoints] = useState<Checkpoint[]>(DEFAULT_CHECKPOINTS);
   const [incidents, setIncidents] = useState<Incident[]>([]);
 
   // Form Self-Onboarding & Check-In (Panel Kiri - UC-01, UC-02, UC-03)
+  // Kode PIN Acara otomatis terisi dengan PIN seragam '202601'
   const [namaRelawan, setNamaRelawan] = useState<string>('');
   const [selectedRole, setSelectedRole] = useState<VolunteerRole>('Water Station');
   const [selectedCheckpointId, setSelectedCheckpointId] = useState<number | ''>('');
-  const [pinAcara, setPinAcara] = useState<string>('202601');
+  const [pinAcara, setPinAcara] = useState<string>(DEFAULT_UNIFORM_PIN);
   const [isCheckingIn, setIsCheckingIn] = useState<boolean>(false);
 
   // State Hasil Check-In & Alert Detail Haversine + Accuracy
@@ -99,15 +106,12 @@ export default function VolunteerPortal() {
 
   // State Relawan Aktif (Setelah Check-In)
   const [activeVolunteer, setActiveVolunteer] = useState<Volunteer | null>(() => {
-    const saved = sessionStorage.getItem('unai_active_volunteer');
-    if (saved) {
-      try {
-        return JSON.parse(saved);
-      } catch {
-        return null;
-      }
+    try {
+      const saved = sessionStorage.getItem('unai_active_volunteer');
+      return saved ? JSON.parse(saved) : null;
+    } catch {
+      return null;
     }
-    return null;
   });
 
   // Informasi Sensor & Periodic Polling (UC-04)
@@ -123,7 +127,7 @@ export default function VolunteerPortal() {
   const [visibilityStatus, setVisibilityStatus] = useState<string>(
     typeof document !== 'undefined' ? document.visibilityState : 'visible'
   );
-  const wakeLockSentinelRef = useRef<any>(null);
+  const wakeLockSentinelRef = useRef<WakeLockSentinel | null>(null);
 
   // Mode Simulasi Uji Sensor GPS (Opsional untuk pengujian di PC / skenario skripsi)
   const [gpsSimulationMode, setGpsSimulationMode] = useState<
@@ -134,27 +138,42 @@ export default function VolunteerPortal() {
   const [selectedCategory, setSelectedCategory] = useState<IncidentCategory>('Kram Otot / Spray');
   const [catatanInsiden, setCatatanInsiden] = useState<string>('');
   const [isSendingSos, setIsSendingSos] = useState<boolean>(false);
+  const [isPollingLocation, setIsPollingLocation] = useState<boolean>(false);
+  const [updatingIncidentId, setUpdatingIncidentId] = useState<number | null>(null);
   const [myLatestIncidentId, setMyLatestIncidentId] = useState<number | null>(null);
   const [statusFeedbackMsg, setStatusFeedbackMsg] = useState<string | null>(null);
 
   // Pilihan insiden yang sedang dilihat di Peta Mini (UC-06)
   const [focusedIncidentId, setFocusedIncidentId] = useState<number | null>(null);
 
+  // Refs untuk menjaga stabilitas listener Socket.IO dan kunci anti double-click
+  const activeVolunteerRef = useRef<Volunteer | null>(activeVolunteer);
+  const myLatestIncidentIdRef = useRef<number | null>(myLatestIncidentId);
+  const checkingInLockRef = useRef<boolean>(false);
+  const pollingLockRef = useRef<boolean>(false);
+  const sendingSosLockRef = useRef<boolean>(false);
+  const updatingStatusLockRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    activeVolunteerRef.current = activeVolunteer;
+  }, [activeVolunteer]);
+
+  useEffect(() => {
+    myLatestIncidentIdRef.current = myLatestIncidentId;
+  }, [myLatestIncidentId]);
+
   // Filter otomatis Dropdown Titik Pos Tugas sesuai Kategori Peran (Langkah 3 Poin 1)
   const filteredCheckpoints = useMemo(() => {
     if (selectedRole === 'Water Station' || selectedRole === 'Medis Pos') {
-      // Hanya Pos Utama (Pos 1, Pos 2, Pos 3 / radius_checkin === 50)
       return checkpoints.filter(
         (cp) => cp.radius_checkin === 50 || cp.nama_pos.toLowerCase().startsWith('pos')
       );
     }
     if (selectedRole === 'Marshal') {
-      // Hanya titik Simpang Marshal (radius_checkin === 30)
       return checkpoints.filter(
         (cp) => cp.radius_checkin === 30 || cp.nama_pos.toLowerCase().includes('marshal')
       );
     }
-    // Pacer dan Tim Medis Mobile -> nonaktif (disabled)
     return [];
   }, [checkpoints, selectedRole]);
 
@@ -180,15 +199,20 @@ export default function VolunteerPortal() {
       const data = await res.json();
       if (data.success) {
         setEventData(data.event);
-        setCheckpoints(data.checkpoints || []);
-        setIncidents(data.incidents || []);
-        if (data.incidents && data.incidents.length > 0 && !focusedIncidentId) {
-          setFocusedIncidentId(data.incidents[0].id);
+        if (data.event?.pin_acara) {
+          setPinAcara((prev) => (prev.trim() ? prev : String(data.event.pin_acara)));
         }
-        // Sinkronkan status relawan yang sedang login jika ada
-        if (activeVolunteer) {
+        if (data.checkpoints && data.checkpoints.length > 0) {
+          setCheckpoints(data.checkpoints);
+        }
+        setIncidents(data.incidents || []);
+        if (data.incidents && data.incidents.length > 0) {
+          setFocusedIncidentId((prev) => prev ?? data.incidents[0].id);
+        }
+        const currentVol = activeVolunteerRef.current;
+        if (currentVol) {
           const found = (data.volunteers || []).find(
-            (v: Volunteer) => v.id === activeVolunteer.id
+            (v: Volunteer) => v.id === currentVol.id
           );
           if (found) {
             setActiveVolunteer(found);
@@ -199,34 +223,55 @@ export default function VolunteerPortal() {
     } catch (err) {
       console.error('[VolunteerPortal] Gagal memuat /api/init:', err);
     }
-  }, [activeVolunteer, focusedIncidentId]);
+  }, []);
 
   useEffect(() => {
     fetchInitData();
+  }, [fetchInitData]);
+
+  // Fungsi Pelepasan Screen Wake Lock API
+  const releaseScreenWakeLock = useCallback(async () => {
+    if (wakeLockSentinelRef.current) {
+      try {
+        await wakeLockSentinelRef.current.release();
+      } catch {
+        // ignore
+      } finally {
+        wakeLockSentinelRef.current = null;
+        setWakeLockActive(false);
+      }
+    }
   }, []);
 
   // Fungsi Akuisisi Screen Wake Lock API (Subbab 2.1)
   const requestScreenWakeLock = useCallback(async () => {
     try {
-      if ('wakeLock' in navigator && (navigator as any).wakeLock) {
-        if (wakeLockSentinelRef.current) {
-          try {
-            await wakeLockSentinelRef.current.release();
-          } catch {
-            // ignore
-          }
+      if (typeof navigator !== 'undefined' && 'wakeLock' in navigator && navigator.wakeLock) {
+        if (wakeLockSentinelRef.current && !wakeLockSentinelRef.current.released) {
+          setWakeLockActive(true);
+          return;
         }
-        const sentinel = await (navigator as any).wakeLock.request('screen');
+        const sentinel = await navigator.wakeLock.request('screen');
         wakeLockSentinelRef.current = sentinel;
         setWakeLockActive(true);
-        sentinel.addEventListener('release', () => {
+        sentinel.onrelease = () => {
           setWakeLockActive(false);
-        });
+        };
       }
     } catch (err) {
       console.warn('[WakeLock API] Tidak dapat mengunci layar:', (err as Error).message);
       setWakeLockActive(false);
     }
+  }, []);
+
+  // Cleanup WakeLock saat komponen unmount
+  useEffect(() => {
+    return () => {
+      if (wakeLockSentinelRef.current) {
+        wakeLockSentinelRef.current.release().catch(() => {});
+        wakeLockSentinelRef.current = null;
+      }
+    };
   }, []);
 
   // Helper pembungkus navigator.geolocation.getCurrentPosition(..., { enableHighAccuracy: true })
@@ -237,22 +282,20 @@ export default function VolunteerPortal() {
       accuracy: number;
     }> => {
       return new Promise((resolve, reject) => {
-        // Selalu panggil Web Geolocation API sesuai spesifikasi
         if ('geolocation' in navigator) {
           navigator.geolocation.getCurrentPosition(
             (position) => {
-              // Jika mode pengujian simulasi dipilih oleh penguji di PC, terapkan koordinat uji
               if (gpsSimulationMode !== 'real' && targetCheckpoint) {
                 if (gpsSimulationMode === 'inside_post') {
                   return resolve({
-                    latitude: Number(targetCheckpoint.latitude) + 0.00008, // ~9 meter dari pos
+                    latitude: Number(targetCheckpoint.latitude) + 0.00008,
                     longitude: Number(targetCheckpoint.longitude) + 0.00005,
                     accuracy: 12.5,
                   });
                 }
                 if (gpsSimulationMode === 'outside_post') {
                   return resolve({
-                    latitude: Number(targetCheckpoint.latitude) + 0.0014, // ~155 meter dari pos
+                    latitude: Number(targetCheckpoint.latitude) + 0.0014,
                     longitude: Number(targetCheckpoint.longitude) + 0.001,
                     accuracy: 15.0,
                   });
@@ -261,7 +304,7 @@ export default function VolunteerPortal() {
                   return resolve({
                     latitude: Number(targetCheckpoint.latitude),
                     longitude: Number(targetCheckpoint.longitude),
-                    accuracy: 78.4, // > 50 meter (ditolak / diabaikan)
+                    accuracy: 78.4,
                   });
                 }
               }
@@ -273,7 +316,6 @@ export default function VolunteerPortal() {
               });
             },
             (geoError) => {
-              // Jika dijalankan pada PC tanpa sensor GPS atau izin ditolak saat mode simulasi aktif
               if (gpsSimulationMode !== 'real') {
                 const refLat = targetCheckpoint ? Number(targetCheckpoint.latitude) : -6.817893;
                 const refLng = targetCheckpoint ? Number(targetCheckpoint.longitude) : 107.587672;
@@ -322,9 +364,11 @@ export default function VolunteerPortal() {
   // Fungsi Pengiriman Lokasi Berkala (UC-04: Periodic Polling tiap 60 detik)
   const executePeriodicPoll = useCallback(
     async (volunteerToPoll?: Volunteer | null) => {
-      const vol = volunteerToPoll || activeVolunteer;
-      if (!vol) return;
+      const vol = volunteerToPoll || activeVolunteerRef.current;
+      if (!vol || pollingLockRef.current) return;
 
+      pollingLockRef.current = true;
+      setIsPollingLocation(true);
       const assignedCp = checkpoints.find((c) => c.id === vol.id_checkpoint) || null;
 
       try {
@@ -353,6 +397,12 @@ export default function VolunteerPortal() {
         });
 
         const data = await res.json();
+        if (res.status === 404) {
+          sessionStorage.removeItem('unai_active_volunteer');
+          setActiveVolunteer(null);
+          setPollNotice('Sesi relawan tidak ditemukan di server. Silakan lakukan Check-In ulang.');
+          return;
+        }
         if (data.success && data.volunteer) {
           setActiveVolunteer(data.volunteer);
           sessionStorage.setItem('unai_active_volunteer', JSON.stringify(data.volunteer));
@@ -362,34 +412,40 @@ export default function VolunteerPortal() {
           setLastPollTime(new Date().toLocaleTimeString('id-ID'));
           setPollCountdown(60);
           setPollNotice(data.message || null);
+        } else if (data.message) {
+          setPollNotice(data.message);
         }
       } catch (err) {
         console.warn('[Periodic Poll 60s] Gagal mengambil lokasi:', (err as Error).message);
         setPollNotice(`Peringatan Polling: ${(err as Error).message}`);
+      } finally {
+        pollingLockRef.current = false;
+        setIsPollingLocation(false);
       }
     },
-    [activeVolunteer, checkpoints, acquireGpsCoordinates]
+    [checkpoints, acquireGpsCoordinates]
   );
 
-  // Timer Interval 60 Detik untuk Periodic Polling (UC-04)
+  // Timer Hitung Mundur 60 Detik (Murni tanpa efek samping di dalam state updater)
   useEffect(() => {
     if (!activeVolunteer) return;
 
-    // Aktifkan Screen Wake Lock API secara otomatis saat relawan telah Check-In
     requestScreenWakeLock();
 
     const countdownTimer = setInterval(() => {
-      setPollCountdown((prev) => {
-        if (prev <= 1) {
-          executePeriodicPoll(activeVolunteer);
-          return 60;
-        }
-        return prev - 1;
-      });
+      setPollCountdown((prev) => (prev <= 1 ? 0 : prev - 1));
     }, 1000);
 
     return () => clearInterval(countdownTimer);
-  }, [activeVolunteer, executePeriodicPoll, requestScreenWakeLock]);
+  }, [activeVolunteer, requestScreenWakeLock]);
+
+  // Eksekusi Periodic Poll saat hitung mundur mencapai 0
+  useEffect(() => {
+    if (activeVolunteer && pollCountdown === 0) {
+      setPollCountdown(60);
+      executePeriodicPoll(activeVolunteer);
+    }
+  }, [activeVolunteer, pollCountdown, executePeriodicPoll]);
 
   // Integrasi Page Visibility API (Subbab 2.1):
   // Saat layar ponsel kembali aktif (visibilityState === 'visible'), langsung picu pengiriman lokasi berkala
@@ -397,9 +453,9 @@ export default function VolunteerPortal() {
   useEffect(() => {
     const handleVisibilityChange = () => {
       setVisibilityStatus(document.visibilityState);
-      if (document.visibilityState === 'visible' && activeVolunteer) {
+      if (document.visibilityState === 'visible' && activeVolunteerRef.current) {
         requestScreenWakeLock();
-        executePeriodicPoll(activeVolunteer);
+        executePeriodicPoll(activeVolunteerRef.current);
       }
     };
 
@@ -407,12 +463,17 @@ export default function VolunteerPortal() {
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [activeVolunteer, executePeriodicPoll, requestScreenWakeLock]);
+  }, [executePeriodicPoll, requestScreenWakeLock]);
 
-  // Listener Real-Time Socket.IO (Langkah 3 Poin 2: new_incident, status_updated, volunteer_updated)
+  // Listener Real-Time Socket.IO (Terdaftar stabil satu kali tanpa duplikasi listener)
   useEffect(() => {
+    const onConnect = () => {
+      fetchInitData();
+    };
+
     const onVolunteerUpdated = (updatedVol: Volunteer) => {
-      if (activeVolunteer && updatedVol.id === activeVolunteer.id) {
+      const currentVol = activeVolunteerRef.current;
+      if (currentVol && updatedVol.id === currentVol.id) {
         setActiveVolunteer(updatedVol);
         sessionStorage.setItem('unai_active_volunteer', JSON.stringify(updatedVol));
       }
@@ -439,9 +500,11 @@ export default function VolunteerPortal() {
       setIncidents((prev) =>
         prev.map((inc) => (inc.id === updatedInc.id ? updatedInc : inc))
       );
+      const currentVol = activeVolunteerRef.current;
+      const latestId = myLatestIncidentIdRef.current;
       if (
-        (activeVolunteer && updatedInc.id_pelapor === activeVolunteer.id) ||
-        updatedInc.id === myLatestIncidentId
+        (currentVol && updatedInc.id_pelapor === currentVol.id) ||
+        updatedInc.id === latestId
       ) {
         setStatusFeedbackMsg(
           `Status Laporan #${updatedInc.id} diperbarui secara real-time menjadi: ${updatedInc.status_insiden.toUpperCase()}${
@@ -456,6 +519,7 @@ export default function VolunteerPortal() {
       setStatusFeedbackMsg(payload.message);
     };
 
+    socket.on('connect', onConnect);
     socket.on('volunteer_updated', onVolunteerUpdated);
     socket.on('checkpoint_updated', onCheckpointUpdated);
     socket.on('new_incident', onNewIncident);
@@ -463,28 +527,33 @@ export default function VolunteerPortal() {
     socket.on('status_update_rejected', onStatusUpdateRejected);
 
     return () => {
+      socket.off('connect', onConnect);
       socket.off('volunteer_updated', onVolunteerUpdated);
       socket.off('checkpoint_updated', onCheckpointUpdated);
       socket.off('new_incident', onNewIncident);
       socket.off('status_updated', onStatusUpdated);
       socket.off('status_update_rejected', onStatusUpdateRejected);
     };
-  }, [activeVolunteer, myLatestIncidentId]);
+  }, [fetchInitData]);
 
   // Handler Check-In Kehadiran (Ambil GPS) (UC-01, UC-02, UC-03)
   const handleCheckInSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (checkingInLockRef.current || isCheckingIn) return;
     setCheckinFeedback(null);
 
-    if (!namaRelawan.trim()) {
-      window.alert('Silakan masukkan Nama Relawan terlebih dahulu.');
+    const sanitizedName = namaRelawan
+      .replace(/[<>"`]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 100);
+
+    if (sanitizedName.length < 2 || !/[\p{L}\p{N}]/u.test(sanitizedName)) {
+      window.alert('Nama Relawan wajib diisi minimal 2 karakter huruf/angka yang valid.');
       return;
     }
 
-    if (!pinAcara.trim()) {
-      window.alert('Silakan masukkan Kode PIN Acara (6 Digit).');
-      return;
-    }
+    const effectivePin = pinAcara.trim() || DEFAULT_UNIFORM_PIN;
 
     const targetCheckpoint = !isMobileRoleSelected
       ? checkpoints.find((cp) => cp.id === Number(selectedCheckpointId)) || null
@@ -495,14 +564,13 @@ export default function VolunteerPortal() {
       return;
     }
 
+    checkingInLockRef.current = true;
     setIsCheckingIn(true);
 
     try {
-      // Ambil koordinat GPS dari navigator.geolocation.getCurrentPosition(..., { enableHighAccuracy: true })
       const coords = await acquireGpsCoordinates(targetCheckpoint);
       const clientAccuracy = Number(coords.accuracy.toFixed(1));
 
-      // Hitung jarak Haversine di sisi klien untuk ditampilkan secara transparan pada alert
       let clientHaversineMeters: number | null = null;
       if (targetCheckpoint) {
         clientHaversineMeters = Number(
@@ -519,10 +587,10 @@ export default function VolunteerPortal() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          nama_relawan: namaRelawan.trim(),
+          nama_relawan: sanitizedName,
           role: selectedRole,
           id_checkpoint: isMobileRoleSelected ? null : Number(selectedCheckpointId),
-          pin_acara: pinAcara.trim(),
+          pin_acara: effectivePin,
           latitude: coords.latitude,
           longitude: coords.longitude,
           accuracy_meter: coords.accuracy,
@@ -559,6 +627,7 @@ export default function VolunteerPortal() {
 
       // Check-In Diterima
       const registeredVol: Volunteer = result.volunteer;
+      setNamaRelawan(sanitizedName);
       setActiveVolunteer(registeredVol);
       sessionStorage.setItem('unai_active_volunteer', JSON.stringify(registeredVol));
       setCurrentDistanceMeters(reportedDist);
@@ -566,7 +635,6 @@ export default function VolunteerPortal() {
       setLastPollTime(new Date().toLocaleTimeString('id-ID'));
       setPollCountdown(60);
 
-      // Aktifkan Screen Wake Lock API otomatis
       await requestScreenWakeLock();
 
       const acceptSummary =
@@ -595,18 +663,49 @@ export default function VolunteerPortal() {
       });
       window.alert(errMsg);
     } finally {
+      checkingInLockRef.current = false;
       setIsCheckingIn(false);
     }
   };
 
   // Handler Pengiriman Laporan Darurat SOS (UC-05: Langkah 1–2 Sequence Diagram)
   const handleSendSosAlert = async () => {
+    if (sendingSosLockRef.current || isSendingSos) return;
     if (!activeVolunteer) {
       window.alert('Silakan lakukan Check-In Kehadiran terlebih dahulu sebelum mengirim SOS.');
       return;
     }
 
+    const sanitizedNote = catatanInsiden
+      .replace(/[<>"`]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 500);
+
+    sendingSosLockRef.current = true;
     setIsSendingSos(true);
+
+    const sendViaHttpFallback = async (alertPayload: Record<string, unknown>) => {
+      const res = await fetch(`${API_BASE_URL}/api/incidents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(alertPayload),
+      });
+      const data = await res.json();
+      if (data.success && data.incident) {
+        setMyLatestIncidentId(data.incident.id);
+        setFocusedIncidentId(data.incident.id);
+        setCatatanInsiden('');
+        setStatusFeedbackMsg(
+          `SOS Terkirim! ID Laporan #${data.incident.id} (${data.incident.kategori_insiden}) — ±${Number(
+            data.incident.jarak_pos_meter
+          ).toFixed(0)} m dari ${data.incident.nama_pos_terdekat}`
+        );
+      } else {
+        window.alert(`Gagal mengirim SOS: ${data.message || 'Terjadi kesalahan.'}`);
+      }
+    };
+
     try {
       const assignedCp =
         checkpoints.find((cp) => cp.id === activeVolunteer.id_checkpoint) ||
@@ -614,69 +713,131 @@ export default function VolunteerPortal() {
         null;
 
       const coords = await acquireGpsCoordinates(assignedCp);
+      const alertPayload = {
+        kategori: selectedCategory,
+        lat: coords.latitude,
+        lng: coords.longitude,
+        catatan: sanitizedNote || null,
+        id_pelapor: activeVolunteer.id,
+        id_event: activeVolunteer.id_event || eventData?.id,
+        client_timestamp: Date.now(),
+      };
 
-      socket.emit(
-        'send_alert',
-        {
-          kategori: selectedCategory,
-          lat: coords.latitude,
-          lng: coords.longitude,
-          catatan: catatanInsiden.trim() || null,
-          id_pelapor: activeVolunteer.id,
-          id_event: activeVolunteer.id_event || eventData?.id,
-          client_timestamp: Date.now(),
-        },
-        (ack: { success: boolean; incident?: Incident; message?: string }) => {
-          setIsSendingSos(false);
-          if (ack && ack.success && ack.incident) {
-            setMyLatestIncidentId(ack.incident.id);
-            setFocusedIncidentId(ack.incident.id);
-            setCatatanInsiden('');
-            setStatusFeedbackMsg(
-              `SOS Terkirim! ID Laporan #${ack.incident.id} (${ack.incident.kategori_insiden}) — ±${Number(
-                ack.incident.jarak_pos_meter
-              ).toFixed(0)} m dari ${ack.incident.nama_pos_terdekat}`
-            );
-          } else if (ack && !ack.success) {
-            window.alert(`Gagal mengirim SOS: ${ack.message}`);
+      if (socket.connected) {
+        socket.timeout(8000).emit(
+          'send_alert',
+          alertPayload,
+          async (
+            err: Error | null,
+            ack?: { success: boolean; incident?: Incident; message?: string }
+          ) => {
+            try {
+              if (err) {
+                await sendViaHttpFallback(alertPayload);
+                return;
+              }
+              if (ack && ack.success && ack.incident) {
+                setMyLatestIncidentId(ack.incident.id);
+                setFocusedIncidentId(ack.incident.id);
+                setCatatanInsiden('');
+                setStatusFeedbackMsg(
+                  `SOS Terkirim! ID Laporan #${ack.incident.id} (${ack.incident.kategori_insiden}) — ±${Number(
+                    ack.incident.jarak_pos_meter
+                  ).toFixed(0)} m dari ${ack.incident.nama_pos_terdekat}`
+                );
+              } else if (ack && !ack.success) {
+                window.alert(`Gagal mengirim SOS: ${ack.message}`);
+              }
+            } finally {
+              sendingSosLockRef.current = false;
+              setIsSendingSos(false);
+            }
           }
-        }
-      );
+        );
+      } else {
+        await sendViaHttpFallback(alertPayload);
+        sendingSosLockRef.current = false;
+        setIsSendingSos(false);
+      }
     } catch (err) {
+      sendingSosLockRef.current = false;
       setIsSendingSos(false);
       window.alert(`Gagal mengambil lokasi GPS untuk SOS: ${(err as Error).message}`);
     }
   };
 
   // Handler Pembaruan Status Lapangan (UC-06: Langkah 7 & Langkah 11 Sequence Diagram)
-  const handleFieldStatusUpdate = (incidentId: number, nextStatus: 'Handled' | 'Resolved') => {
+  const handleFieldStatusUpdate = async (incidentId: number, nextStatus: 'Handled' | 'Resolved') => {
+    if (updatingStatusLockRef.current !== null || updatingIncidentId !== null) return;
     if (!activeVolunteer) {
       window.alert('Anda harus Check-In terlebih dahulu untuk memperbarui status penanganan.');
       return;
     }
 
-    socket.emit(
-      'update_status',
-      {
-        incident_id: incidentId,
-        id_penangani: activeVolunteer.id,
-        status: nextStatus,
-        client_timestamp: Date.now(),
-      },
-      (ack: {
-        success: boolean;
-        locked?: boolean;
-        incident?: Incident;
-        message?: string;
-      }) => {
-        if (ack && !ack.success && ack.message) {
-          window.alert(ack.message);
-        }
+    updatingStatusLockRef.current = incidentId;
+    setUpdatingIncidentId(incidentId);
+
+    const payload = {
+      incident_id: incidentId,
+      id_penangani: activeVolunteer.id,
+      status: nextStatus,
+      client_timestamp: Date.now(),
+    };
+
+    const updateViaHttpFallback = async () => {
+      const res = await fetch(`${API_BASE_URL}/api/incidents/${incidentId}/status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok && data.message) {
+        window.alert(data.message);
       }
-    );
+    };
+
+    if (socket.connected) {
+      socket.timeout(8000).emit(
+        'update_status',
+        payload,
+        async (
+          err: Error | null,
+          ack?: {
+            success: boolean;
+            locked?: boolean;
+            incident?: Incident;
+            message?: string;
+          }
+        ) => {
+          try {
+            if (err) {
+              await updateViaHttpFallback();
+              return;
+            }
+            if (ack && !ack.success && ack.message) {
+              window.alert(ack.message);
+            }
+          } catch (fallbackErr) {
+            window.alert(`Gagal memperbarui status: ${(fallbackErr as Error).message}`);
+          } finally {
+            updatingStatusLockRef.current = null;
+            setUpdatingIncidentId(null);
+          }
+        }
+      );
+    } else {
+      try {
+        await updateViaHttpFallback();
+      } catch (err) {
+        window.alert(`Gagal memperbarui status: ${(err as Error).message}`);
+      } finally {
+        updatingStatusLockRef.current = null;
+        setUpdatingIncidentId(null);
+      }
+    }
   };
 
-  // Laporan terbaru milik relawan yang sedang login (untuk Kotak Status Real-Time di bawah tombol SOS)
+  // Laporan terbaru milik relawan yang sedang login
   const myLatestIncident = useMemo(() => {
     if (myLatestIncidentId) {
       const byId = incidents.find((i) => i.id === myLatestIncidentId);
@@ -734,100 +895,181 @@ export default function VolunteerPortal() {
     return [sumLat / checkpoints.length, sumLng / checkpoints.length];
   }, [checkpoints]);
 
-  // Badge Warna & Label Indikator Status Lokasi (Langkah 3 Poin 2)
+  // Badge Warna & Label Indikator Status Lokasi (Kontras tinggi untuk Dark & Light Mode)
   const getLocationBadgeProps = () => {
     if (!activeVolunteer) {
       return {
         label: 'BELUM CHECK-IN (MENUNGGU PRESENSI)',
-        bgClass: 'bg-slate-800 border-slate-600 text-slate-300',
-        dotClass: 'bg-slate-400',
+        bgClass: isDark
+          ? 'bg-slate-800 border-slate-600 text-slate-200'
+          : 'bg-slate-200 border-slate-400 text-slate-800',
+        dotClass: 'bg-slate-500',
       };
     }
     const status = activeVolunteer.status_lokasi;
     if (status === 'Active') {
       return {
         label: 'STATUS: ACTIVE (<= 100m Pos / <= 50m Marshal)',
-        bgClass: 'bg-emerald-950/90 border-emerald-500 text-emerald-300',
-        dotClass: 'bg-emerald-400 animate-pulse',
+        bgClass: isDark
+          ? 'bg-emerald-950/90 border-emerald-500 text-emerald-300'
+          : 'bg-emerald-100 border-emerald-600 text-emerald-900',
+        dotClass: 'bg-emerald-500 animate-pulse',
       };
     }
     if (status === 'Active (Mobile)') {
       return {
         label: 'STATUS: ACTIVE (MOBILE)',
-        bgClass: 'bg-blue-950/90 border-blue-500 text-blue-300',
-        dotClass: 'bg-blue-400 animate-pulse',
+        bgClass: isDark
+          ? 'bg-blue-950/90 border-blue-500 text-blue-300'
+          : 'bg-blue-100 border-blue-600 text-blue-900',
+        dotClass: 'bg-blue-500 animate-pulse',
       };
     }
     if (status === 'Out of Area') {
       return {
         label: 'STATUS: OUT OF AREA',
-        bgClass: 'bg-orange-950/90 border-orange-500 text-orange-300',
-        dotClass: 'bg-orange-400 animate-ping',
+        bgClass: isDark
+          ? 'bg-orange-950/90 border-orange-500 text-orange-300'
+          : 'bg-orange-100 border-orange-600 text-orange-900',
+        dotClass: 'bg-orange-500 animate-ping',
       };
     }
     return {
       label: 'STATUS: UNKNOWN (> 180s)',
-      bgClass: 'bg-slate-800/95 border-slate-500 text-slate-300',
-      dotClass: 'bg-slate-400',
+      bgClass: isDark
+        ? 'bg-slate-800/95 border-slate-500 text-slate-300'
+        : 'bg-slate-200 border-slate-500 text-slate-800',
+      dotClass: 'bg-slate-500',
     };
   };
 
   const badgeProps = getLocationBadgeProps();
 
+  // Kelas permukaan responsif berdasarkan Tema (Dark + OLED Low-Power vs Dark Standar vs Light Mode)
+  const pageBgClass = isDark
+    ? lowPowerMode
+      ? 'bg-black text-slate-100'
+      : 'bg-slate-950 text-slate-100'
+    : 'bg-slate-100 text-slate-900';
+
+  const headerBgClass = isDark
+    ? lowPowerMode
+      ? 'bg-zinc-950 border-zinc-800'
+      : 'bg-slate-900 border-slate-800'
+    : 'bg-white border-slate-200 shadow-sm';
+
+  const cardBgClass = isDark
+    ? lowPowerMode
+      ? 'bg-zinc-950 border-zinc-800'
+      : 'bg-slate-900 border-slate-800'
+    : 'bg-white border-slate-200 shadow-sm';
+
+  const subCardBgClass = isDark
+    ? 'bg-slate-900/90 border-slate-800'
+    : 'bg-slate-50 border-slate-200';
+
+  const inputBgClass = isDark
+    ? 'bg-slate-900 border-slate-700 text-white placeholder-slate-500 focus:border-emerald-500'
+    : 'bg-white border-slate-300 text-slate-900 placeholder-slate-400 focus:border-emerald-600';
+
+  const headingTextClass = isDark ? 'text-white' : 'text-slate-900';
+  const labelTextClass = isDark ? 'text-slate-300' : 'text-slate-700';
+  const mutedTextClass = isDark ? 'text-slate-400' : 'text-slate-600';
+  const dividerClass = isDark ? 'border-slate-800' : 'border-slate-200';
+
   return (
-    <div
-      className={`min-h-screen transition-colors duration-200 ${
-        lowPowerMode
-          ? 'bg-black text-slate-100'
-          : 'bg-slate-900 text-slate-100'
-      }`}
-    >
-      {/* Top Bar Navigasi & Status Browser APIs */}
-      <header
-        className={`border-b px-4 py-3 ${
-          lowPowerMode ? 'bg-zinc-950 border-zinc-800' : 'bg-slate-950 border-slate-800'
-        }`}
-      >
-        <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-lg bg-emerald-600/20 border border-emerald-500/40 flex items-center justify-center text-emerald-400 font-bold">
-              FR
-            </div>
-            <div>
-              <h1 className="text-lg font-bold tracking-tight text-white">
-                Portal Web Relawan — {eventData?.nama_event || 'UNAI Fun Run 2026'}
-              </h1>
-              <p className="text-xs text-slate-400">
-                Presensi Geofencing Berdiferensiasi, Periodic Polling 60s &amp; Real-Time SOS Alert
-              </p>
+    <div className={`min-h-screen overflow-x-hidden transition-colors duration-200 ${pageBgClass}`}>
+      {/* Top Bar Navigasi & Switcher Peran Ganda (Pacer/Relawan <-> Koordinator) */}
+      <header className={`border-b px-3 sm:px-4 py-2.5 sticky top-0 z-30 backdrop-blur ${headerBgClass}`}>
+        <div className="max-w-7xl mx-auto flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div
+                className={`w-9 h-9 sm:w-10 sm:h-10 shrink-0 rounded-lg border flex items-center justify-center font-bold text-sm ${
+                  isDark
+                    ? 'bg-emerald-600/20 border-emerald-500/40 text-emerald-400'
+                    : 'bg-emerald-100 border-emerald-300 text-emerald-700'
+                }`}
+              >
+                FR
+              </div>
+              <div className="min-w-0">
+                <h1 className={`text-sm sm:text-lg font-bold tracking-tight truncate ${headingTextClass}`}>
+                  Portal Relawan — {eventData?.nama_event || 'UNAI Fun Run 2026'}
+                </h1>
+                <p className={`text-[11px] sm:text-xs truncate ${mutedTextClass}`}>
+                  Geofencing, Periodic Polling 60s &amp; Real-Time SOS
+                </p>
+              </div>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            {/* Tombol Toggle Low-Power Dark Display (Screen Wake Lock API UI) */}
-            <button
-              type="button"
-              onClick={() => {
-                setLowPowerMode((prev) => !prev);
-                requestScreenWakeLock();
-              }}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium border flex items-center gap-1.5 transition ${
-                lowPowerMode
-                  ? 'bg-zinc-900 border-emerald-500/50 text-emerald-300'
-                  : 'bg-slate-800 border-slate-700 text-slate-300'
+          <div className="flex flex-wrap items-center justify-between sm:justify-end gap-1.5 sm:gap-2">
+            {/* Tombol Navigasi Cepat Peran Ganda (Relawan / Pacer <-> Koordinator) */}
+            <div
+              className={`inline-flex rounded-lg p-0.5 border text-xs font-bold ${
+                isDark ? 'bg-slate-900 border-slate-700' : 'bg-slate-100 border-slate-300'
               }`}
-              title="Mode Layar Hemat Daya (OLED Low-Power Dark Display) & Screen Wake Lock"
             >
-              {lowPowerMode ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
-              <span>Low-Power Dark Display: {lowPowerMode ? 'ON' : 'OFF'}</span>
-            </button>
+              <Link
+                to="/relawan"
+                className="px-2.5 py-1 rounded-md bg-emerald-600 text-white shadow-sm"
+              >
+                Portal Relawan
+              </Link>
+              <Link
+                to="/dashboard"
+                className={`px-2.5 py-1 rounded-md transition ${
+                  isDark
+                    ? 'text-indigo-300 hover:bg-slate-800'
+                    : 'text-indigo-700 hover:bg-white'
+                }`}
+              >
+                Dashboard Koordinator
+              </Link>
+            </div>
 
-            <Link
-              to="/dashboard"
-              className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition"
-            >
-              Buka Dashboard Koordinator &rarr;
-            </Link>
+            <div className="flex items-center gap-1.5">
+              {/* Tombol Toggle Dark / Light Mode (Tersimpan di localStorage) */}
+              <button
+                type="button"
+                onClick={toggleTheme}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold border flex items-center gap-1 transition ${
+                  isDark
+                    ? 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-amber-300'
+                    : 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-800'
+                }`}
+                title="Ubah Tema Tampilan (Dark Mode / Light Mode)"
+              >
+                {isDark ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+                <span className="hidden xs:inline">{isDark ? 'Light' : 'Dark'}</span>
+              </button>
+
+              {/* Tombol Toggle Low-Power Dark Display (Screen Wake Lock API UI) */}
+              <button
+                type="button"
+                onClick={() => {
+                  if (!isDark) {
+                    setTheme('dark');
+                    setLowPowerMode(true);
+                  } else {
+                    setLowPowerMode((prev) => !prev);
+                  }
+                  requestScreenWakeLock();
+                }}
+                className={`px-2.5 py-1.5 rounded-lg text-xs font-medium border flex items-center gap-1 transition ${
+                  isDark && lowPowerMode
+                    ? 'bg-zinc-900 border-emerald-500/60 text-emerald-300'
+                    : isDark
+                    ? 'bg-slate-800 border-slate-700 text-slate-300'
+                    : 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                }`}
+                title="Mode Layar Gelap Hemat Daya (OLED Low-Power Dark Display) & Screen Wake Lock"
+              >
+                <BatteryCharging className="w-3.5 h-3.5" />
+                <span>OLED: {isDark && lowPowerMode ? 'ON' : 'OFF'}</span>
+              </button>
+            </div>
           </div>
         </div>
       </header>
@@ -838,29 +1080,31 @@ export default function VolunteerPortal() {
             PANEL KIRI: FORM SELF-ONBOARDING & CHECK-IN (UC-01, UC-02, UC-03)
         =================================================================== */}
         <section
-          className={`lg:col-span-5 rounded-xl border p-5 flex flex-col justify-between ${
-            lowPowerMode
-              ? 'bg-zinc-950 border-zinc-800'
-              : 'bg-slate-950/90 border-slate-800'
-          }`}
+          className={`lg:col-span-5 rounded-xl border p-5 flex flex-col justify-between ${cardBgClass}`}
         >
           <div>
-            <div className="flex items-center justify-between border-b border-slate-800 pb-3 mb-4">
+            <div className={`flex items-center justify-between border-b pb-3 mb-4 ${dividerClass}`}>
               <div>
-                <span className="text-[11px] uppercase tracking-wider font-semibold text-emerald-400">
+                <span
+                  className={`text-[11px] uppercase tracking-wider font-semibold ${
+                    isDark ? 'text-emerald-400' : 'text-emerald-700'
+                  }`}
+                >
                   UC-01 &bull; UC-02 &bull; UC-03
                 </span>
-                <h2 className="text-base font-bold text-white mt-0.5">
+                <h2 className={`text-base font-bold mt-0.5 ${headingTextClass}`}>
                   Form Self-Onboarding &amp; Check-In
                 </h2>
               </div>
-              <UserCheck className="w-5 h-5 text-emerald-400" />
+              <UserCheck
+                className={`w-5 h-5 ${isDark ? 'text-emerald-400' : 'text-emerald-600'}`}
+              />
             </div>
 
             <form onSubmit={handleCheckInSubmit} className="space-y-4">
               {/* 1. Input Nama Relawan */}
               <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                <label className={`block text-xs font-semibold mb-1.5 ${labelTextClass}`}>
                   Nama Relawan
                 </label>
                 <input
@@ -868,20 +1112,20 @@ export default function VolunteerPortal() {
                   value={namaRelawan}
                   onChange={(e) => setNamaRelawan(e.target.value)}
                   placeholder="Masukkan nama lengkap Anda"
-                  className="w-full rounded-lg bg-slate-900 border border-slate-700 px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+                  className={`w-full rounded-lg border px-3.5 py-2.5 text-sm focus:outline-none ${inputBgClass}`}
                   required
                 />
               </div>
 
               {/* 2. Dropdown Kategori Peran */}
               <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                <label className={`block text-xs font-semibold mb-1.5 ${labelTextClass}`}>
                   Kategori Peran Tugas
                 </label>
                 <select
                   value={selectedRole}
                   onChange={(e) => setSelectedRole(e.target.value as VolunteerRole)}
-                  className="w-full rounded-lg bg-slate-900 border border-slate-700 px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-emerald-500"
+                  className={`w-full rounded-lg border px-3.5 py-2.5 text-sm focus:outline-none ${inputBgClass}`}
                 >
                   {ALL_ROLES.map((role) => (
                     <option key={role} value={role}>
@@ -896,9 +1140,9 @@ export default function VolunteerPortal() {
                 </select>
               </div>
 
-              {/* 3. Dropdown Titik Pos Tugas (Otomatis memfilter Pos Utama vs Simpang Marshal vs Disabled) */}
+              {/* 3. Dropdown Titik Pos Tugas */}
               <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                <label className={`block text-xs font-semibold mb-1.5 ${labelTextClass}`}>
                   Titik Pos Tugas
                 </label>
                 <select
@@ -909,8 +1153,10 @@ export default function VolunteerPortal() {
                   disabled={isMobileRoleSelected}
                   className={`w-full rounded-lg border px-3.5 py-2.5 text-sm focus:outline-none ${
                     isMobileRoleSelected
-                      ? 'bg-slate-900/40 border-slate-800 text-slate-500 cursor-not-allowed'
-                      : 'bg-slate-900 border-slate-700 text-white focus:border-emerald-500'
+                      ? isDark
+                        ? 'bg-slate-900/40 border-slate-800 text-slate-500 cursor-not-allowed'
+                        : 'bg-slate-100 border-slate-300 text-slate-400 cursor-not-allowed'
+                      : inputBgClass
                   }`}
                 >
                   {isMobileRoleSelected ? (
@@ -926,7 +1172,7 @@ export default function VolunteerPortal() {
                     ))
                   )}
                 </select>
-                <p className="text-[11px] text-slate-400 mt-1">
+                <p className={`text-[11px] mt-1 ${mutedTextClass}`}>
                   {selectedRole === 'Water Station' || selectedRole === 'Medis Pos'
                     ? 'Menampilkan 3 Pos Utama (Water Station & Medis Pos: Check-In <= 50 m).'
                     : selectedRole === 'Marshal'
@@ -935,31 +1181,50 @@ export default function VolunteerPortal() {
                 </p>
               </div>
 
-              {/* 4. Input Kode PIN Acara (6 Digit) */}
+              {/* 4. Input Kode PIN Acara (6 Digit - Terisi Otomatis '202601') */}
               <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                  Kode PIN Acara (6 Digit)
-                </label>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className={`block text-xs font-semibold ${labelTextClass}`}>
+                    Kode PIN Acara (6 Digit)
+                  </label>
+                  <span
+                    className={`text-[10px] font-semibold px-2 py-0.5 rounded ${
+                      isDark
+                        ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/50'
+                        : 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                    }`}
+                  >
+                    Auto-Fill PIN Seragam: 202601
+                  </span>
+                </div>
                 <input
                   type="text"
                   maxLength={6}
                   value={pinAcara}
                   onChange={(e) => setPinAcara(e.target.value)}
-                  placeholder="Masukkan 6 digit PIN Acara (202601)"
-                  className="w-full rounded-lg bg-slate-900 border border-slate-700 px-3.5 py-2.5 text-sm font-mono tracking-widest text-white placeholder-slate-500 focus:outline-none focus:border-emerald-500"
+                  placeholder="202601"
+                  className={`w-full rounded-lg border px-3.5 py-2.5 text-sm font-mono tracking-widest focus:outline-none ${inputBgClass}`}
                   required
                 />
               </div>
 
               {/* Opsi Bantu Simulasi Sensor GPS untuk Pengujian di PC/Laptop */}
-              <div className="rounded-lg bg-slate-900/90 border border-slate-800 p-3">
-                <label className="block text-[11px] font-semibold text-amber-400 mb-1">
+              <div className={`rounded-lg border p-3 ${subCardBgClass}`}>
+                <label
+                  className={`block text-[11px] font-semibold mb-1 ${
+                    isDark ? 'text-amber-400' : 'text-amber-700'
+                  }`}
+                >
                   Mode Pembacaan Sensor GPS (`navigator.geolocation`)
                 </label>
                 <select
                   value={gpsSimulationMode}
-                  onChange={(e) => setGpsSimulationMode(e.target.value as any)}
-                  className="w-full rounded bg-slate-950 border border-slate-700 px-2.5 py-1.5 text-xs text-slate-200"
+                  onChange={(e) =>
+                    setGpsSimulationMode(
+                      e.target.value as 'real' | 'inside_post' | 'outside_post' | 'poor_accuracy'
+                    )
+                  }
+                  className={`w-full rounded border px-2.5 py-1.5 text-xs ${inputBgClass}`}
                 >
                   <option value="real">
                     Sensor GPS Asli Perangkat (enableHighAccuracy: true)
@@ -980,7 +1245,7 @@ export default function VolunteerPortal() {
               <button
                 type="submit"
                 disabled={isCheckingIn}
-                className="w-full rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:bg-emerald-800 text-white font-bold py-3 px-4 text-sm shadow-lg shadow-emerald-950/50 flex items-center justify-center gap-2 transition"
+                className="w-full rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:bg-emerald-800 text-white font-bold py-3 px-4 text-sm shadow-lg shadow-emerald-950/30 flex items-center justify-center gap-2 transition"
               >
                 <Navigation className="w-4 h-4" />
                 <span>
@@ -996,23 +1261,39 @@ export default function VolunteerPortal() {
               <div
                 className={`mt-4 rounded-xl border p-3.5 text-xs ${
                   checkinFeedback.type === 'success'
-                    ? 'bg-emerald-950/60 border-emerald-500/60 text-emerald-200'
-                    : 'bg-red-950/60 border-red-500/60 text-red-200'
+                    ? isDark
+                      ? 'bg-emerald-950/60 border-emerald-500/60 text-emerald-200'
+                      : 'bg-emerald-50 border-emerald-500 text-emerald-900'
+                    : isDark
+                    ? 'bg-red-950/60 border-red-500/60 text-red-200'
+                    : 'bg-red-50 border-red-500 text-red-900'
                 }`}
               >
                 <div className="font-bold text-sm mb-1 flex items-center gap-1.5">
                   {checkinFeedback.type === 'success' ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                    <CheckCircle2
+                      className={`w-4 h-4 shrink-0 ${
+                        isDark ? 'text-emerald-400' : 'text-emerald-600'
+                      }`}
+                    />
                   ) : (
-                    <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+                    <AlertTriangle
+                      className={`w-4 h-4 shrink-0 ${
+                        isDark ? 'text-red-400' : 'text-red-600'
+                      }`}
+                    />
                   )}
                   <span>{checkinFeedback.title}</span>
                 </div>
                 <p className="leading-relaxed mb-2">{checkinFeedback.message}</p>
-                <div className="grid grid-cols-2 gap-2 pt-2 border-t border-white/10 font-mono text-[11px]">
+                <div
+                  className={`grid grid-cols-2 gap-2 pt-2 border-t font-mono text-[11px] ${
+                    isDark ? 'border-white/10' : 'border-slate-300'
+                  }`}
+                >
                   <div>
-                    <span className="text-slate-400 block">Jarak Haversine (d):</span>
-                    <strong className="text-white">
+                    <span className={`block ${mutedTextClass}`}>Jarak Haversine (d):</span>
+                    <strong className={headingTextClass}>
                       {checkinFeedback.distanceMeters !== null &&
                       checkinFeedback.distanceMeters !== undefined
                         ? `${checkinFeedback.distanceMeters.toFixed(1)} meter`
@@ -1020,8 +1301,8 @@ export default function VolunteerPortal() {
                     </strong>
                   </div>
                   <div>
-                    <span className="text-slate-400 block">coords.accuracy:</span>
-                    <strong className="text-white">
+                    <span className={`block ${mutedTextClass}`}>coords.accuracy:</span>
+                    <strong className={headingTextClass}>
                       {checkinFeedback.accuracyMeters !== null &&
                       checkinFeedback.accuracyMeters !== undefined
                         ? `±${checkinFeedback.accuracyMeters.toFixed(1)} meter`
@@ -1035,22 +1316,26 @@ export default function VolunteerPortal() {
 
           {/* Info Sesi Relawan Aktif */}
           {activeVolunteer && (
-            <div className="mt-5 pt-4 border-t border-slate-800 text-xs text-slate-300 space-y-1.5">
+            <div className={`mt-5 pt-4 border-t text-xs space-y-1.5 ${dividerClass}`}>
               <div className="flex items-center justify-between">
-                <span className="text-slate-400">Relawan Aktif:</span>
-                <strong className="text-white">
+                <span className={mutedTextClass}>Relawan Aktif:</span>
+                <strong className={headingTextClass}>
                   {activeVolunteer.nama_relawan} (#{activeVolunteer.id})
                 </strong>
               </div>
               <div className="flex items-center justify-between">
-                <span className="text-slate-400">Peran &amp; Pos Tugas:</span>
-                <span className="text-emerald-300 font-medium">
+                <span className={mutedTextClass}>Peran &amp; Pos Tugas:</span>
+                <span
+                  className={`font-medium ${
+                    isDark ? 'text-emerald-300' : 'text-emerald-700'
+                  }`}
+                >
                   {activeVolunteer.role}{' '}
                   {activeVolunteer.nama_pos ? `— ${activeVolunteer.nama_pos}` : '(Mobile)'}
                 </span>
               </div>
               <div className="flex items-center justify-between">
-                <span className="text-slate-400">Waktu Check-In:</span>
+                <span className={mutedTextClass}>Waktu Check-In:</span>
                 <span className="font-mono">
                   {activeVolunteer.check_in_time
                     ? new Date(activeVolunteer.check_in_time).toLocaleTimeString('id-ID')
@@ -1063,8 +1348,14 @@ export default function VolunteerPortal() {
                   sessionStorage.removeItem('unai_active_volunteer');
                   setActiveVolunteer(null);
                   setCheckinFeedback(null);
+                  setPinAcara(DEFAULT_UNIFORM_PIN);
+                  releaseScreenWakeLock();
                 }}
-                className="w-full mt-2 py-1.5 rounded border border-slate-700 hover:bg-slate-800 text-slate-300 text-xs transition"
+                className={`w-full mt-2 py-1.5 rounded border text-xs font-medium transition ${
+                  isDark
+                    ? 'border-slate-700 hover:bg-slate-800 text-slate-300'
+                    : 'border-slate-300 hover:bg-slate-100 text-slate-700'
+                }`}
               >
                 Ganti Akun / Check-In Relawan Lain
               </button>
@@ -1077,26 +1368,33 @@ export default function VolunteerPortal() {
         =================================================================== */}
         <section className="lg:col-span-7 space-y-5">
           {/* 1. BADGE INDIKATOR BESAR STATUS LOKASI & PERIODIC POLLING (UC-04) */}
-          <div
-            className={`rounded-xl border p-5 ${
-              lowPowerMode
-                ? 'bg-zinc-950 border-zinc-800'
-                : 'bg-slate-950/90 border-slate-800'
-            }`}
-          >
-            <div className="flex items-center justify-between mb-3">
-              <span className="text-[11px] uppercase tracking-wider font-semibold text-emerald-400">
+          <div className={`rounded-xl border p-5 ${cardBgClass}`}>
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <span
+                className={`text-[11px] uppercase tracking-wider font-semibold ${
+                  isDark ? 'text-emerald-400' : 'text-emerald-700'
+                }`}
+              >
                 Panel Aktif Periodic Polling &amp; SOS (UC-04 &bull; UC-05)
               </span>
-              <div className="flex items-center gap-2 text-[11px] text-slate-400">
+              <div className={`flex items-center gap-2 text-[11px] ${mutedTextClass}`}>
                 <span className="flex items-center gap-1">
-                  <Smartphone className="w-3.5 h-3.5 text-emerald-400" />
-                  WakeLock: <strong className="text-slate-200">{wakeLockActive ? 'Aktif' : 'Siaga'}</strong>
+                  <Smartphone
+                    className={`w-3.5 h-3.5 ${
+                      isDark ? 'text-emerald-400' : 'text-emerald-600'
+                    }`}
+                  />
+                  WakeLock:{' '}
+                  <strong className={headingTextClass}>
+                    {wakeLockActive ? 'Aktif' : 'Siaga'}
+                  </strong>
                 </span>
                 <span>&bull;</span>
                 <span className="flex items-center gap-1">
-                  <Eye className="w-3.5 h-3.5 text-blue-400" />
-                  Layar: <strong className="text-slate-200">{visibilityStatus}</strong>
+                  <Eye
+                    className={`w-3.5 h-3.5 ${isDark ? 'text-blue-400' : 'text-blue-600'}`}
+                  />
+                  Layar: <strong className={headingTextClass}>{visibilityStatus}</strong>
                 </span>
               </div>
             </div>
@@ -1115,20 +1413,27 @@ export default function VolunteerPortal() {
               {activeVolunteer && (
                 <button
                   type="button"
+                  disabled={isPollingLocation}
                   onClick={() => executePeriodicPoll(activeVolunteer)}
-                  className="px-2.5 py-1 rounded bg-white/10 hover:bg-white/20 text-xs font-medium flex items-center gap-1 transition"
+                  className={`px-2.5 py-1 rounded text-xs font-semibold flex items-center gap-1 transition disabled:opacity-50 ${
+                    isDark
+                      ? 'bg-white/10 hover:bg-white/20 text-white'
+                      : 'bg-slate-900/10 hover:bg-slate-900/20 text-slate-900'
+                  }`}
                 >
-                  <RefreshCw className="w-3.5 h-3.5" />
-                  <span>Kirim Lokasi Sekarang</span>
+                  <RefreshCw className={`w-3.5 h-3.5 ${isPollingLocation ? 'animate-spin' : ''}`} />
+                  <span>{isPollingLocation ? 'Mengirim...' : 'Kirim Lokasi Sekarang'}</span>
                 </button>
               )}
             </div>
 
             {/* Baris Metrik Jarak Haversine, coords.accuracy, dan Hitung Mundur Periodic Polling */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mt-3 text-xs">
-              <div className="rounded-lg bg-slate-900/90 border border-slate-800 p-3">
-                <span className="text-slate-400 block text-[11px]">Jarak Haversine Saat Ini (d)</span>
-                <strong className="text-white text-sm font-mono">
+              <div className={`rounded-lg border p-3 ${subCardBgClass}`}>
+                <span className={`block text-[11px] ${mutedTextClass}`}>
+                  Jarak Haversine Saat Ini (d)
+                </span>
+                <strong className={`text-sm font-mono ${headingTextClass}`}>
                   {currentDistanceMeters !== null
                     ? `${currentDistanceMeters.toFixed(1)} m`
                     : activeVolunteer?.status_lokasi === 'Active (Mobile)'
@@ -1136,21 +1441,31 @@ export default function VolunteerPortal() {
                     : '-'}
                 </strong>
               </div>
-              <div className="rounded-lg bg-slate-900/90 border border-slate-800 p-3">
-                <span className="text-slate-400 block text-[11px]">Akurasi Sensor (coords.accuracy)</span>
-                <strong className="text-white text-sm font-mono">
+              <div className={`rounded-lg border p-3 ${subCardBgClass}`}>
+                <span className={`block text-[11px] ${mutedTextClass}`}>
+                  Akurasi Sensor (coords.accuracy)
+                </span>
+                <strong className={`text-sm font-mono ${headingTextClass}`}>
                   {currentAccuracyMeters !== null ? `±${currentAccuracyMeters.toFixed(1)} m` : '-'}
                 </strong>
               </div>
-              <div className="rounded-lg bg-slate-900/90 border border-slate-800 p-3">
-                <span className="text-slate-400 block text-[11px]">Siklus Polling Berikutnya</span>
-                <strong className="text-emerald-400 text-sm font-mono">
+              <div className={`rounded-lg border p-3 ${subCardBgClass}`}>
+                <span className={`block text-[11px] ${mutedTextClass}`}>
+                  Siklus Polling Berikutnya
+                </span>
+                <strong
+                  className={`text-sm font-mono ${
+                    isDark ? 'text-emerald-400' : 'text-emerald-700'
+                  }`}
+                >
                   {activeVolunteer ? `${pollCountdown} detik` : 'Menunggu Check-In'}
                 </strong>
               </div>
             </div>
 
-            <div className="mt-2.5 flex flex-wrap items-center justify-between text-[11px] text-slate-400 gap-2">
+            <div
+              className={`mt-2.5 flex flex-wrap items-center justify-between text-[11px] gap-2 ${mutedTextClass}`}
+            >
               <span>
                 Periodic Polling: Tiap 60 detik (Timeout &gt; 180s = Unknown | Filter Akurasi &le; 50m)
               </span>
@@ -1158,26 +1473,30 @@ export default function VolunteerPortal() {
             </div>
 
             {pollNotice && (
-              <p className="mt-2 text-[11px] text-amber-300 bg-amber-950/40 border border-amber-800/50 rounded px-2.5 py-1">
+              <p
+                className={`mt-2 text-[11px] border rounded px-2.5 py-1 ${
+                  isDark
+                    ? 'text-amber-300 bg-amber-950/40 border-amber-800/50'
+                    : 'text-amber-900 bg-amber-50 border-amber-300'
+                }`}
+              >
                 {pollNotice}
               </p>
             )}
           </div>
 
           {/* 2. FORM KIRIM LAPORAN INCIDENT ALERT (SOS & GPS) (UC-05) */}
-          <div
-            className={`rounded-xl border p-5 ${
-              lowPowerMode
-                ? 'bg-zinc-950 border-zinc-800'
-                : 'bg-slate-950/90 border-slate-800'
-            }`}
-          >
+          <div className={`rounded-xl border p-5 ${cardBgClass}`}>
             <div className="flex items-center justify-between mb-3">
               <div>
-                <span className="text-[11px] uppercase tracking-wider font-semibold text-red-400">
+                <span
+                  className={`text-[11px] uppercase tracking-wider font-semibold ${
+                    isDark ? 'text-red-400' : 'text-red-600'
+                  }`}
+                >
                   UC-05 &bull; Real-Time Incident Alert
                 </span>
-                <h3 className="text-base font-bold text-white">
+                <h3 className={`text-base font-bold ${headingTextClass}`}>
                   Kirim Laporan Incident Alert (SOS &amp; GPS)
                 </h3>
               </div>
@@ -1185,7 +1504,7 @@ export default function VolunteerPortal() {
             </div>
 
             {/* 4 Tombol Pilihan Kategori Insiden */}
-            <label className="block text-xs font-semibold text-slate-300 mb-2">
+            <label className={`block text-xs font-semibold mb-2 ${labelTextClass}`}>
               Pilih Kategori Insiden:
             </label>
             <div className="grid grid-cols-2 gap-2.5 mb-4">
@@ -1198,14 +1517,18 @@ export default function VolunteerPortal() {
                     onClick={() => setSelectedCategory(kategori)}
                     className={`p-3 rounded-xl border text-left text-xs font-bold transition flex items-center justify-between ${
                       isSelected
-                        ? 'bg-red-950/80 border-red-500 text-red-200 ring-2 ring-red-500/30'
-                        : 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                        ? isDark
+                          ? 'bg-red-950/80 border-red-500 text-red-200 ring-2 ring-red-500/30'
+                          : 'bg-red-50 border-red-600 text-red-900 ring-2 ring-red-500/20'
+                        : isDark
+                        ? 'bg-slate-900 border-slate-800 text-slate-300 hover:border-slate-700'
+                        : 'bg-slate-50 border-slate-300 text-slate-700 hover:border-slate-400'
                     }`}
                   >
                     <span>{kategori}</span>
                     <span
                       className={`w-2.5 h-2.5 rounded-full ${
-                        isSelected ? 'bg-red-400' : 'bg-slate-700'
+                        isSelected ? 'bg-red-500' : isDark ? 'bg-slate-700' : 'bg-slate-300'
                       }`}
                     />
                   </button>
@@ -1215,7 +1538,7 @@ export default function VolunteerPortal() {
 
             {/* Input Catatan Insiden */}
             <div className="mb-4">
-              <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+              <label className={`block text-xs font-semibold mb-1.5 ${labelTextClass}`}>
                 Catatan Insiden (Opsional)
               </label>
               <input
@@ -1223,7 +1546,7 @@ export default function VolunteerPortal() {
                 value={catatanInsiden}
                 onChange={(e) => setCatatanInsiden(e.target.value)}
                 placeholder="Tulis catatan insiden..."
-                className="w-full rounded-lg bg-slate-900 border border-slate-700 px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-red-500"
+                className={`w-full rounded-lg border px-3.5 py-2.5 text-sm focus:outline-none ${inputBgClass}`}
               />
             </div>
 
@@ -1232,7 +1555,7 @@ export default function VolunteerPortal() {
               type="button"
               disabled={isSendingSos}
               onClick={handleSendSosAlert}
-              className="w-full rounded-xl bg-red-600 hover:bg-red-500 disabled:bg-red-900 text-white font-extrabold py-3.5 px-4 text-sm tracking-wide shadow-lg shadow-red-950/60 flex items-center justify-center gap-2 transition"
+              className="w-full rounded-xl bg-red-600 hover:bg-red-500 disabled:bg-red-900 text-white font-extrabold py-3.5 px-4 text-sm tracking-wide shadow-lg shadow-red-950/40 flex items-center justify-center gap-2 transition"
             >
               <Send className="w-4 h-4" />
               <span>
@@ -1243,18 +1566,24 @@ export default function VolunteerPortal() {
             </button>
 
             {/* Kotak Status Real-Time di Bawah Tombol SOS */}
-            <div className="mt-4 rounded-xl bg-slate-900 border border-slate-700 px-4 py-3 text-xs">
+            <div className={`mt-4 rounded-xl border px-4 py-3 text-xs ${subCardBgClass}`}>
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-semibold text-slate-300">
+                <span className={`font-semibold ${labelTextClass}`}>
                   Status Laporan Anda:{' '}
                   {myLatestIncident ? (
                     <strong
                       className={
                         myLatestIncident.status_insiden === 'New'
-                          ? 'text-red-400'
+                          ? isDark
+                            ? 'text-red-400'
+                            : 'text-red-600'
                           : myLatestIncident.status_insiden === 'Handled'
-                          ? 'text-amber-400'
-                          : 'text-emerald-400'
+                          ? isDark
+                            ? 'text-amber-400'
+                            : 'text-amber-700'
+                          : isDark
+                          ? 'text-emerald-400'
+                          : 'text-emerald-700'
                       }
                     >
                       {myLatestIncident.status_insiden === 'New' && 'NEW'}
@@ -1263,13 +1592,13 @@ export default function VolunteerPortal() {
                       {myLatestIncident.status_insiden === 'Resolved' && 'RESOLVED'}
                     </strong>
                   ) : (
-                    <strong className="text-slate-400">NEW / HANDLED / RESOLVED</strong>
+                    <strong className={mutedTextClass}>NEW / HANDLED / RESOLVED</strong>
                   )}{' '}
-                  <span className="text-slate-400">(Real-Time via Socket.IO)</span>
+                  <span className={mutedTextClass}>(Real-Time via Socket.IO)</span>
                 </span>
 
                 {myLatestIncident && (
-                  <span className="font-mono text-[11px] text-slate-400">
+                  <span className={`font-mono text-[11px] ${mutedTextClass}`}>
                     #{myLatestIncident.id} &bull; &plusmn;
                     {Number(myLatestIncident.jarak_pos_meter).toFixed(0)} m dari{' '}
                     {myLatestIncident.nama_pos_terdekat}
@@ -1277,33 +1606,41 @@ export default function VolunteerPortal() {
                 )}
               </div>
               {statusFeedbackMsg && (
-                <p className="mt-1.5 text-[11px] text-emerald-300">{statusFeedbackMsg}</p>
+                <p
+                  className={`mt-1.5 text-[11px] font-medium ${
+                    isDark ? 'text-emerald-300' : 'text-emerald-700'
+                  }`}
+                >
+                  {statusFeedbackMsg}
+                </p>
               )}
             </div>
           </div>
 
           {/* 3. SEKSI LIHAT TITIK INSIDEN & PERBARUI STATUS LAPANGAN (UC-06) */}
-          <div
-            className={`rounded-xl border p-5 ${
-              lowPowerMode
-                ? 'bg-zinc-950 border-zinc-800'
-                : 'bg-slate-950/90 border-slate-800'
-            }`}
-          >
+          <div className={`rounded-xl border p-5 ${cardBgClass}`}>
             <div className="flex items-center justify-between mb-3">
               <div>
-                <span className="text-[11px] uppercase tracking-wider font-semibold text-amber-400">
+                <span
+                  className={`text-[11px] uppercase tracking-wider font-semibold ${
+                    isDark ? 'text-amber-400' : 'text-amber-700'
+                  }`}
+                >
                   UC-06 &bull; Respons Petugas Lapangan &amp; Medis
                 </span>
-                <h3 className="text-base font-bold text-white">
+                <h3 className={`text-base font-bold ${headingTextClass}`}>
                   Lihat Titik Insiden &amp; Perbarui Status Lapangan
                 </h3>
               </div>
-              <Activity className="w-5 h-5 text-amber-400" />
+              <Activity
+                className={`w-5 h-5 ${isDark ? 'text-amber-400' : 'text-amber-600'}`}
+              />
             </div>
 
             {/* Peta Mini Lokasi Insiden & Patokan Pos Terdekat */}
-            <div className="h-56 w-full rounded-xl overflow-hidden border border-slate-800 mb-4 relative z-0">
+            <div
+              className={`h-56 w-full rounded-xl overflow-hidden border mb-4 relative z-0 ${dividerClass}`}
+            >
               <MapContainer
                 center={
                   focusedIncident
@@ -1377,7 +1714,9 @@ export default function VolunteerPortal() {
 
             {/* Daftar Insiden Aktif Beserta Patokan Jarak Pos Terdekat & Tombol Tangani / Selesai */}
             {incidents.length === 0 ? (
-              <div className="rounded-lg bg-slate-900/60 border border-slate-800 p-4 text-center text-xs text-slate-400">
+              <div
+                className={`rounded-lg border p-4 text-center text-xs ${subCardBgClass} ${mutedTextClass}`}
+              >
                 Belum ada laporan insiden darurat yang masuk.
               </div>
             ) : (
@@ -1394,16 +1733,22 @@ export default function VolunteerPortal() {
                       onClick={() => setFocusedIncidentId(inc.id)}
                       className={`rounded-xl border p-3.5 text-xs transition cursor-pointer ${
                         inc.status_insiden === 'New'
-                          ? 'bg-red-950/30 border-red-500/50'
+                          ? isDark
+                            ? 'bg-red-950/30 border-red-500/50'
+                            : 'bg-red-50 border-red-300'
                           : inc.status_insiden === 'Handled'
-                          ? 'bg-amber-950/30 border-amber-500/50'
-                          : 'bg-slate-900/60 border-slate-800'
+                          ? isDark
+                            ? 'bg-amber-950/30 border-amber-500/50'
+                            : 'bg-amber-50 border-amber-300'
+                          : subCardBgClass
                       }`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
                         <div className="flex items-center gap-2">
-                          <span className="font-mono font-bold text-white">#{inc.id}</span>
-                          <span className="font-bold text-sm text-white">
+                          <span className={`font-mono font-bold ${headingTextClass}`}>
+                            #{inc.id}
+                          </span>
+                          <span className={`font-bold text-sm ${headingTextClass}`}>
                             {inc.kategori_insiden}
                           </span>
                           <span
@@ -1418,13 +1763,19 @@ export default function VolunteerPortal() {
                             {inc.status_insiden}
                           </span>
                         </div>
-                        <span className="text-[11px] font-mono text-slate-400 flex items-center gap-1">
+                        <span
+                          className={`text-[11px] font-mono flex items-center gap-1 ${mutedTextClass}`}
+                        >
                           <Clock className="w-3 h-3" />
                           {new Date(inc.created_at).toLocaleTimeString('id-ID')}
                         </span>
                       </div>
 
-                      <div className="text-emerald-300 font-semibold mb-1 flex items-center gap-1">
+                      <div
+                        className={`font-semibold mb-1 flex items-center gap-1 ${
+                          isDark ? 'text-emerald-300' : 'text-emerald-700'
+                        }`}
+                      >
                         <MapPin className="w-3.5 h-3.5 shrink-0" />
                         <span>
                           Jarak Pos Terdekat: &plusmn;{Number(inc.jarak_pos_meter).toFixed(0)} m dari{' '}
@@ -1433,16 +1784,25 @@ export default function VolunteerPortal() {
                       </div>
 
                       {inc.catatan && (
-                        <p className="text-slate-300 italic mb-1.5">Catatan: "{inc.catatan}"</p>
+                        <p className={`italic mb-1.5 ${labelTextClass}`}>
+                          Catatan: "{inc.catatan}"
+                        </p>
                       )}
 
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 mb-2.5">
+                      <div
+                        className={`flex flex-wrap items-center justify-between gap-2 text-[11px] mb-2.5 ${mutedTextClass}`}
+                      >
                         <span>
-                          Pelapor: <strong className="text-slate-200">{inc.nama_pelapor || `#${inc.id_pelapor}`}</strong>
+                          Pelapor:{' '}
+                          <strong className={headingTextClass}>
+                            {inc.nama_pelapor || `#${inc.id_pelapor}`}
+                          </strong>
                         </span>
                         <span>
                           Penangani:{' '}
-                          <strong className="text-amber-300">
+                          <strong
+                            className={isDark ? 'text-amber-300' : 'text-amber-700'}
+                          >
                             {inc.nama_penangani ? (
                               <span className="inline-flex items-center gap-1">
                                 <Lock className="w-3 h-3" />
@@ -1456,21 +1816,29 @@ export default function VolunteerPortal() {
                       </div>
 
                       {/* Tombol Aksi Lapangan UC-06: Tangani (Set Handled) & Selesai (Set Resolved) */}
-                      <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-white/10">
+                      <div
+                        className={`flex flex-wrap items-center gap-2 pt-2 border-t ${
+                          isDark ? 'border-white/10' : 'border-slate-200'
+                        }`}
+                      >
                         <button
                           type="button"
-                          disabled={inc.status_insiden !== 'New'}
+                          disabled={inc.status_insiden !== 'New' || updatingIncidentId === inc.id}
                           onClick={(e) => {
                             e.stopPropagation();
                             handleFieldStatusUpdate(inc.id, 'Handled');
                           }}
                           className={`px-3 py-1.5 rounded-lg font-bold text-xs transition ${
-                            inc.status_insiden === 'New'
+                            inc.status_insiden === 'New' && updatingIncidentId !== inc.id
                               ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
-                              : 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                              : isDark
+                              ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                              : 'bg-slate-200 text-slate-400 cursor-not-allowed'
                           }`}
                         >
-                          {inc.status_insiden === 'New'
+                          {updatingIncidentId === inc.id
+                            ? 'Memproses...'
+                            : inc.status_insiden === 'New'
                             ? 'Tangani (Set Handled)'
                             : isLockedByOther
                             ? `Dikunci oleh ${inc.nama_penangani}`
@@ -1479,18 +1847,22 @@ export default function VolunteerPortal() {
 
                         <button
                           type="button"
-                          disabled={inc.status_insiden === 'Resolved'}
+                          disabled={inc.status_insiden === 'Resolved' || updatingIncidentId === inc.id}
                           onClick={(e) => {
                             e.stopPropagation();
                             handleFieldStatusUpdate(inc.id, 'Resolved');
                           }}
                           className={`px-3 py-1.5 rounded-lg font-bold text-xs transition ${
-                            inc.status_insiden !== 'Resolved'
+                            inc.status_insiden !== 'Resolved' && updatingIncidentId !== inc.id
                               ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                              : 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                              : isDark
+                              ? 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                              : 'bg-slate-200 text-slate-400 cursor-not-allowed'
                           }`}
                         >
-                          {inc.status_insiden === 'Resolved'
+                          {updatingIncidentId === inc.id
+                            ? 'Memproses...'
+                            : inc.status_insiden === 'Resolved'
                             ? 'Sudah Resolved'
                             : 'Selesai (Set Resolved)'}
                         </button>
@@ -1506,4 +1878,3 @@ export default function VolunteerPortal() {
     </div>
   );
 }
-

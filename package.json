@@ -1,0 +1,16 @@
+{
+  "name": "unai-funrun-web",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Aplikasi Manajemen Event Lari Berbasis Web (Studi Kasus: UNAI Fun Run 2026)",
+  "scripts": {
+    "build": "npm install --include=dev --prefix client && npm run build --prefix client && npm install --include=dev --prefix server && npm run build --prefix server",
+    "start": "node -e \"process.env.NODE_ENV = process.env.NODE_ENV || 'production'; require('./server/dist/index.js');\"",
+    "dev:server": "npm run dev --prefix server",
+    "dev:client": "npm run dev --prefix client"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
+

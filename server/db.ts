@@ -8,20 +8,50 @@ dotenv.config();
 const DEFAULT_DB_URL = 'postgresql://postgres:postgres123@localhost:5432/funrun_db';
 export const DATABASE_URL = process.env.DATABASE_URL || DEFAULT_DB_URL;
 
+/** Deteksi apakah URL database mengarah ke localhost / 127.0.0.1 atau ke Cloud (seperti Neon.tech / Render). */
+export function isLocalDatabaseUrl(connectionString: string): boolean {
+  try {
+    const parsed = new URL(connectionString);
+    const host = (parsed.hostname || '').toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host === '::1';
+  } catch {
+    return connectionString.includes('localhost') || connectionString.includes('127.0.0.1');
+  }
+}
+
+const isLocalDb = isLocalDatabaseUrl(DATABASE_URL);
+
+// Pool koneksi PostgreSQL yang otomatis mengaktifkan SSL saat menggunakan URL Cloud (Neon.tech / Render)
 export const pool = new Pool({
   connectionString: DATABASE_URL,
+  ssl: isLocalDb ? false : { rejectUnauthorized: false },
+  max: Number(process.env.PG_POOL_MAX) || 20,
+  idleTimeoutMillis: 30_000,
+  connectionTimeoutMillis: 15_000,
+  statement_timeout: 15_000,
+});
+
+// Error pada koneksi idle (mis. scale-to-zero Neon.tech) tidak boleh mematikan proses Node.js
+pool.on('error', (err) => {
+  console.error('[DB] Error koneksi idle pada pool PostgreSQL (server tetap berjalan):', err.message);
 });
 
 export const query = (text: string, params?: unknown[]) => pool.query(text, params);
 
 async function ensureDatabaseExists(): Promise<void> {
+  // Pada database cloud (Neon.tech), database sudah tersedia dari connection string
+  if (!isLocalDb) return;
+
   try {
     const url = new URL(DATABASE_URL);
     const dbName = url.pathname.replace(/^\//, '') || 'funrun_db';
     const adminUrl = new URL(DATABASE_URL);
     adminUrl.pathname = '/postgres';
 
-    const adminClient = new Client({ connectionString: adminUrl.toString() });
+    const adminClient = new Client({
+      connectionString: adminUrl.toString(),
+      ssl: false,
+    });
     await adminClient.connect();
     try {
       const res = await adminClient.query(
@@ -30,15 +60,27 @@ async function ensureDatabaseExists(): Promise<void> {
       );
       if (res.rowCount === 0) {
         await adminClient.query(`CREATE DATABASE "${dbName}"`);
-        console.log(`[DB] Database "${dbName}" berhasil dibuat.`);
+        console.log(`[DB] Database lokal "${dbName}" berhasil dibuat.`);
       }
     } finally {
       await adminClient.end();
     }
   } catch (err) {
-    // Jika database sudah ada atau user tidak punya akses ke postgres default db, lanjutkan koneksi langsung
     console.warn('[DB] Lewati pemeriksaan pembuatan database awal:', (err as Error).message);
   }
+}
+
+function resolveSchemaSqlPath(): string {
+  const candidates = [
+    path.join(__dirname, 'schema.sql'),
+    path.join(__dirname, '..', 'schema.sql'),
+    path.resolve(process.cwd(), 'schema.sql'),
+    path.resolve(process.cwd(), 'server', 'schema.sql'),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return path.join(__dirname, 'schema.sql');
 }
 
 export async function initDatabase(): Promise<void> {
@@ -48,11 +90,15 @@ export async function initDatabase(): Promise<void> {
   try {
     await client.query('BEGIN');
 
-    // Baca dan jalankan schema.sql
-    const schemaPath = path.join(__dirname, 'schema.sql');
+    // Baca dan jalankan schema.sql (aman untuk dijalankan dari src maupun dist/)
+    const schemaPath = resolveSchemaSqlPath();
     const schemaSql = fs.readFileSync(schemaPath, 'utf-8');
     await client.query(schemaSql);
-    console.log('[DB] Skema 5 tabel (events, checkpoints, volunteers, location_logs, incidents) siap.');
+    console.log(
+      `[DB] Skema 5 tabel (events, checkpoints, volunteers, location_logs, incidents) siap (${
+        isLocalDb ? 'PostgreSQL Lokal' : 'PostgreSQL Cloud SSL'
+      }).`
+    );
 
     // Cek apakah tabel events masih kosong
     const eventCountRes = await client.query('SELECT COUNT(*)::int AS count FROM events');
@@ -70,8 +116,11 @@ export async function initDatabase(): Promise<void> {
       eventId = insertEventRes.rows[0].id;
       console.log(`[DB] Seed awal Event "UNAI Fun Run 2026" (ID: ${eventId}, PIN: 202601) berhasil dibuat.`);
     } else {
-      const existingEventRes = await client.query('SELECT id FROM events ORDER BY id ASC LIMIT 1');
+      const existingEventRes = await client.query('SELECT id, pin_acara FROM events ORDER BY id ASC LIMIT 1');
       eventId = existingEventRes.rows[0].id;
+      if (existingEventRes.rows[0].pin_acara !== '202601') {
+        await client.query('UPDATE events SET pin_acara = $1 WHERE id = $2', ['202601', eventId]);
+      }
     }
 
     // Cek apakah tabel checkpoints masih kosong
@@ -187,4 +236,3 @@ if (require.main === module) {
       process.exit(1);
     });
 }
-
