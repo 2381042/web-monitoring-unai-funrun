@@ -15,7 +15,8 @@
     "express": "^4.21.2",
     "pg": "^8.13.3",
     "socket.io": "^4.8.1",
-    "tsx": "^4.19.2"
+    "tsx": "^4.19.2",
+    "unai-funrun-web": "file:.."
   },
   "devDependencies": {
     "@types/cors": "^2.8.17",

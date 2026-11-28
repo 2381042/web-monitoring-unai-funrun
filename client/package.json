@@ -15,7 +15,8 @@
     "react-dom": "^18.3.1",
     "react-leaflet": "^4.2.1",
     "react-router-dom": "^6.28.2",
-    "socket.io-client": "^4.8.1"
+    "socket.io-client": "^4.8.1",
+    "unai-funrun-web": "file:.."
   },
   "devDependencies": {
     "@types/leaflet": "^1.9.16",
@@ -29,4 +30,3 @@
     "vite": "^6.0.11"
   }
 }
-
