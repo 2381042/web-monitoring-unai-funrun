@@ -33,7 +33,11 @@ import {
   Moon,
 } from 'lucide-react';
 import { Checkpoint, EventData, Incident, Volunteer } from '../types';
-import { DEFAULT_CHECKPOINTS, buildOrderedRoutePolyline } from '../utils/defaultCheckpoints';
+import {
+  DEFAULT_CHECKPOINTS,
+  buildOrderedRoutePolyline,
+  buildMarshalBluePolyline,
+} from '../utils/defaultCheckpoints';
 import { socket, API_BASE_URL } from '../socket';
 import { useTheme } from '../context/ThemeContext';
 
@@ -65,21 +69,48 @@ function MapCameraBoundsController({
   return null;
 }
 
-// Pembuat Ikon Dinamis Leaflet untuk Checkpoints, Volunteers, dan Incidents
+// Pembuat Ikon Dinamis Leaflet untuk Checkpoints, Volunteers (dengan tanda khusus Marshal), dan Incidents
 function createCheckpointIcon(isMainPost: boolean, label: string) {
-  const bg = isMainPost ? '#059669' : '#2563eb';
+  if (isMainPost) {
+    return new L.DivIcon({
+      className: 'custom-cp-marker',
+      html: `<div style="background:#059669;color:#fff;padding:2px 7px;border-radius:6px;border:2px solid #fff;font-size:10px;font-weight:800;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.5);transform:translate(-50%,-50%);">${label}</div>`,
+      iconSize: [0, 0],
+    });
+  }
+  // Tanda Titik Biru Pos Marshal
   return new L.DivIcon({
-    className: 'custom-cp-marker',
-    html: `<div style="background:${bg};color:#fff;padding:2px 6px;border-radius:6px;border:2px solid #fff;font-size:10px;font-weight:800;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.5);transform:translate(-50%,-50%);">${label}</div>`,
+    className: 'custom-marshal-cp-marker',
+    html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-85%);">
+      <div style="background:#1d4ed8;color:#ffffff;padding:2px 7px;border-radius:9999px;border:2px solid #93c5fd;font-size:10px;font-weight:800;white-space:nowrap;box-shadow:0 2px 8px rgba(37,99,235,0.75);display:flex;align-items:center;gap:3px;">
+        <span>🚩</span><span>${label}</span>
+      </div>
+      <div style="width:12px;height:12px;border-radius:9999px;background:#3b82f6;border:2px solid #ffffff;box-shadow:0 0 8px #2563eb;margin-top:2px;"></div>
+    </div>`,
     iconSize: [0, 0],
   });
 }
 
-function createVolunteerIcon(status: string, name: string) {
+function createVolunteerIcon(status: string, name: string, role?: string) {
   let color = '#64748b'; // Unknown -> Abu-abu
   if (status === 'Active') color = '#10b981'; // Active -> Hijau
   else if (status === 'Active (Mobile)') color = '#3b82f6'; // Active (Mobile) -> Biru
   else if (status === 'Out of Area') color = '#f97316'; // Out of Area -> Oranye/Merah
+
+  if (role === 'Marshal') {
+    const badgeBorder = status === 'Out of Area' ? '#f97316' : status === 'Unknown' ? '#64748b' : '#2563eb';
+    return new L.DivIcon({
+      className: 'custom-marshal-vol-marker',
+      html: `<div title="Marshal: ${name} (${status})" style="display:flex;align-items:center;gap:4px;transform:translate(-10px,-10px);">
+        <div style="background:#2563eb;width:20px;height:20px;border-radius:9999px;border:3px solid ${
+          status === 'Active' ? '#ffffff' : badgeBorder
+        };box-shadow:0 0 10px #3b82f6;display:flex;align-items:center;justify-content:center;color:#fff;font-size:10px;font-weight:900;">M</div>
+        <span style="background:rgba(15,23,42,0.92);color:#93c5fd;border:1px solid ${badgeBorder};padding:1px 6px;border-radius:6px;font-size:10px;font-weight:800;white-space:nowrap;box-shadow:0 2px 4px rgba(0,0,0,0.4);">🚩 Marshal: ${name}</span>
+      </div>`,
+      iconSize: [20, 20],
+      iconAnchor: [10, 10],
+    });
+  }
 
   return new L.DivIcon({
     className: 'custom-vol-marker',
@@ -409,10 +440,15 @@ export default function CoordinatorDashboard() {
     return incidents[0] || null;
   }, [incidents, selectedIncidentId]);
 
-  // Garis Rute (<Polyline />) Dinamis Mengikuti Seluruh Titik Checkpoints Aktif (3 Pos Utama + Pos Marshal yang dibuat saat login)
+  // Garis Rute (<Polyline />) Dinamis Mengikuti Seluruh Titik Checkpoints Aktif & Titik Biru Marshal yang Login
   const dynamicRoutePositions = useMemo<[number, number][]>(() => {
-    return buildOrderedRoutePolyline(checkpoints);
-  }, [checkpoints]);
+    return buildOrderedRoutePolyline(checkpoints, volunteers);
+  }, [checkpoints, volunteers]);
+
+  // Garis Penghubung Khusus Titik-Titik Biru Marshal
+  const marshalBluePositions = useMemo<[number, number][]>(() => {
+    return buildMarshalBluePolyline(checkpoints, volunteers);
+  }, [checkpoints, volunteers]);
 
   // Posisi Tengah Peta (center) Dinamis Mengikuti Rata-Rata Koordinat Checkpoints Terbaru di Database
   const dynamicMapCenter = useMemo<[number, number]>(() => {
@@ -1238,7 +1274,7 @@ export default function CoordinatorDashboard() {
                   }}
                 />
 
-                {/* Garis Rute 7,2 km UNAI Fun Run Dinamis Mengikuti Titik Checkpoints Terbaru */}
+                {/* Garis Rute 7,2 km UNAI Fun Run Dinamis Mengikuti Titik Pos Utama & Titik Biru Marshal */}
                 {dynamicRoutePositions.length > 1 && (
                   <Polyline
                     positions={dynamicRoutePositions}
@@ -1247,6 +1283,19 @@ export default function CoordinatorDashboard() {
                       weight: 4,
                       opacity: 0.85,
                       dashArray: '8, 6',
+                    }}
+                  />
+                )}
+
+                {/* Garis Biru Penghubung Titik-Titik Biru Marshal yang Sudah Login */}
+                {marshalBluePositions.length > 1 && (
+                  <Polyline
+                    positions={marshalBluePositions}
+                    pathOptions={{
+                      color: '#3b82f6',
+                      weight: 3,
+                      opacity: 0.9,
+                      dashArray: '4, 6',
                     }}
                   />
                 )}
@@ -1308,14 +1357,14 @@ export default function CoordinatorDashboard() {
                   );
                 })}
 
-                {/* Render Posisi Seluruh Relawan Secara Real-Time */}
+                {/* Render Posisi Seluruh Relawan Secara Real-Time (Dengan Tanda Khusus untuk Marshal) */}
                 {volunteers
                   .filter((v) => v.current_lat !== null && v.current_lng !== null)
                   .map((v) => (
                     <Marker
                       key={v.id}
                       position={[Number(v.current_lat), Number(v.current_lng)]}
-                      icon={createVolunteerIcon(v.status_lokasi, v.nama_relawan)}
+                      icon={createVolunteerIcon(v.status_lokasi, v.nama_relawan, v.role)}
                     >
                       <Popup>
                         <div className="text-xs space-y-1">

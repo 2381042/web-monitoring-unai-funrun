@@ -29,7 +29,11 @@ import {
   VolunteerRole,
 } from '../types';
 import { calculateHaversineDistance } from '../utils/haversine';
-import { DEFAULT_CHECKPOINTS, buildOrderedRoutePolyline } from '../utils/defaultCheckpoints';
+import {
+  DEFAULT_CHECKPOINTS,
+  buildOrderedRoutePolyline,
+  buildMarshalBluePolyline,
+} from '../utils/defaultCheckpoints';
 import { socket, API_BASE_URL } from '../socket';
 import { useTheme } from '../context/ThemeContext';
 
@@ -49,6 +53,17 @@ const checkpointPinIcon = new L.DivIcon({
   iconSize: [20, 20],
   iconAnchor: [10, 10],
 });
+
+function createMiniMapMarshalIcon(label: string) {
+  return new L.DivIcon({
+    className: 'custom-mini-marshal-pin',
+    html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-85%);">
+      <div style="background:#1d4ed8;color:#ffffff;padding:1px 6px;border-radius:9999px;border:2px solid #93c5fd;font-size:9px;font-weight:800;white-space:nowrap;box-shadow:0 2px 6px rgba(37,99,235,0.75);">🚩 ${label}</div>
+      <div style="width:11px;height:11px;border-radius:9999px;background:#3b82f6;border:2px solid #ffffff;box-shadow:0 0 6px #2563eb;margin-top:1px;"></div>
+    </div>`,
+    iconSize: [0, 0],
+  });
+}
 
 function MiniMapBoundsUpdater({ checkpoints }: { checkpoints: Checkpoint[] }) {
   const map = useMap();
@@ -877,8 +892,18 @@ export default function VolunteerPortal() {
   }, [incidents, focusedIncidentId]);
 
   const dynamicRoutePositions = useMemo<[number, number][]>(() => {
-    return buildOrderedRoutePolyline(checkpoints);
-  }, [checkpoints]);
+    return buildOrderedRoutePolyline(
+      checkpoints,
+      activeVolunteer ? [activeVolunteer] : undefined
+    );
+  }, [checkpoints, activeVolunteer]);
+
+  const marshalBluePositions = useMemo<[number, number][]>(() => {
+    return buildMarshalBluePolyline(
+      checkpoints,
+      activeVolunteer ? [activeVolunteer] : undefined
+    );
+  }, [checkpoints, activeVolunteer]);
 
   const dynamicMapCenter = useMemo<[number, number]>(() => {
     if (!checkpoints || checkpoints.length === 0) {
@@ -1687,29 +1712,47 @@ export default function VolunteerPortal() {
                     }}
                   />
                 )}
-                {checkpoints.map((cp) => (
-                  <React.Fragment key={cp.id}>
-                    <Marker
-                      position={[Number(cp.latitude), Number(cp.longitude)]}
-                      icon={checkpointPinIcon}
-                    >
-                      <Popup>
-                        <strong>{cp.nama_pos}</strong>
-                        <br />
-                        Radius Check-In: {cp.radius_checkin}m
-                      </Popup>
-                    </Marker>
-                    <Circle
-                      center={[Number(cp.latitude), Number(cp.longitude)]}
-                      radius={cp.radius_monitoring}
-                      pathOptions={{
-                        color: cp.radius_checkin === 50 ? '#10b981' : '#3b82f6',
-                        fillOpacity: 0.08,
-                        weight: 1,
-                      }}
-                    />
-                  </React.Fragment>
-                ))}
+                {marshalBluePositions.length > 1 && (
+                  <Polyline
+                    positions={marshalBluePositions}
+                    pathOptions={{
+                      color: '#3b82f6',
+                      weight: 2.5,
+                      opacity: 0.9,
+                      dashArray: '4, 5',
+                    }}
+                  />
+                )}
+                {checkpoints.map((cp) => {
+                  const lowerName = cp.nama_pos.toLowerCase();
+                  const isMainPost =
+                    lowerName.startsWith('pos 1') ||
+                    lowerName.startsWith('pos 2') ||
+                    lowerName.startsWith('pos 3');
+                  return (
+                    <React.Fragment key={cp.id}>
+                      <Marker
+                        position={[Number(cp.latitude), Number(cp.longitude)]}
+                        icon={isMainPost ? checkpointPinIcon : createMiniMapMarshalIcon(cp.nama_pos)}
+                      >
+                        <Popup>
+                          <strong>{cp.nama_pos}</strong>
+                          <br />
+                          Radius Check-In: {cp.radius_checkin}m / Pantau: {cp.radius_monitoring}m
+                        </Popup>
+                      </Marker>
+                      <Circle
+                        center={[Number(cp.latitude), Number(cp.longitude)]}
+                        radius={cp.radius_monitoring}
+                        pathOptions={{
+                          color: isMainPost ? '#10b981' : '#3b82f6',
+                          fillOpacity: 0.08,
+                          weight: 1,
+                        }}
+                      />
+                    </React.Fragment>
+                  );
+                })}
                 {incidents.map((inc) => (
                   <Marker
                     key={inc.id}

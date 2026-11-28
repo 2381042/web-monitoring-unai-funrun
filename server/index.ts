@@ -994,7 +994,18 @@ function resolveClientDistPath(): string {
 
 const staticDir = resolveClientDistPath();
 console.log(`[Server] Menyajikan file statis frontend dari: ${staticDir}`);
-app.use(express.static(staticDir));
+app.use(
+  express.static(staticDir, {
+    index: false,
+    setHeaders: (res, filePath) => {
+      if (filePath.endsWith('.html')) {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
+      }
+    },
+  })
+);
 
 // SPA Fallback: arahkan seluruh rute non-API & non-Socket.IO (seperti /, /relawan, dan /dashboard) ke index.html
 app.get('*', (req: Request, res: Response, next: NextFunction) => {
@@ -1004,6 +1015,9 @@ app.get('*', (req: Request, res: Response, next: NextFunction) => {
   const currentStaticDir = resolveClientDistPath();
   const indexHtmlPath = path.join(currentStaticDir, 'index.html');
   if (fs.existsSync(indexHtmlPath)) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
     return res.sendFile(indexHtmlPath);
   }
   return res

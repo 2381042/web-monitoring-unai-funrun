@@ -1,4 +1,4 @@
-import { Checkpoint } from '../types';
+import { Checkpoint, Volunteer } from '../types';
 
 export const DEFAULT_CHECKPOINTS: Checkpoint[] = [
   {
@@ -34,50 +34,126 @@ export const DEFAULT_CHECKPOINTS: Checkpoint[] = [
 ];
 
 /**
- * Menyusun garis rute (<Polyline />) secara dinamis mengikuti seluruh titik Checkpoints aktif
- * (3 Pos Utama + titik Pos Marshal yang dibuat saat Marshal check-in), dimulai dari Pos 3 (Start/Finish)
- * memutar searah jarum jam dan kembali ke titik awal.
+ * Menyusun garis rute (<Polyline />) secara dinamis yang menyambungkan seluruh titik Pos Utama (hijau)
+ * dan seluruh titik biru Marshal yang sudah login (baik dari tabel checkpoints maupun posisi aktif Marshal),
+ * dimulai dari Pos 3 (Start/Finish) memutar searah jarum jam dan kembali ke Pos 3.
  */
-export function buildOrderedRoutePolyline(checkpoints: Checkpoint[]): [number, number][] {
-  if (!checkpoints || checkpoints.length === 0) return [];
-  if (checkpoints.length === 1) {
-    return [[Number(checkpoints[0].latitude), Number(checkpoints[0].longitude)]];
+export function buildOrderedRoutePolyline(
+  checkpoints: Checkpoint[],
+  volunteers?: Volunteer[]
+): [number, number][] {
+  const points: { lat: number; lng: number; isStart: boolean }[] = [];
+
+  for (const cp of checkpoints || []) {
+    const lat = Number(cp.latitude);
+    const lng = Number(cp.longitude);
+    if (Number.isFinite(lat) && Number.isFinite(lng)) {
+      points.push({
+        lat,
+        lng,
+        isStart: cp.nama_pos.toLowerCase().startsWith('pos 3'),
+      });
+    }
   }
 
-  const centerLat =
-    checkpoints.reduce((acc, cp) => acc + Number(cp.latitude), 0) / checkpoints.length;
-  const centerLng =
-    checkpoints.reduce((acc, cp) => acc + Number(cp.longitude), 0) / checkpoints.length;
+  // Sertakan juga titik koordinat Marshal yang sedang login jika belum terwakili di daftar checkpoints
+  if (volunteers && volunteers.length > 0) {
+    for (const v of volunteers) {
+      if (v.role === 'Marshal' && v.current_lat !== null && v.current_lng !== null) {
+        const vLat = Number(v.current_lat);
+        const vLng = Number(v.current_lng);
+        if (Number.isFinite(vLat) && Number.isFinite(vLng)) {
+          const alreadyExists = points.some(
+            (p) => Math.abs(p.lat - vLat) < 0.00005 && Math.abs(p.lng - vLng) < 0.00005
+          );
+          if (!alreadyExists) {
+            points.push({ lat: vLat, lng: vLng, isStart: false });
+          }
+        }
+      }
+    }
+  }
 
-  // Hitung sudut searah jarum jam dari titik tengah lintasan
-  const getClockwiseAngle = (lat: number, lng: number) => {
-    return Math.atan2(lng - centerLng, lat - centerLat);
-  };
+  if (points.length === 0) return [];
+  if (points.length === 1) return [[points[0].lat, points[0].lng]];
 
-  const sorted = checkpoints.slice().sort((a, b) => {
-    return (
-      getClockwiseAngle(Number(a.latitude), Number(a.longitude)) -
-      getClockwiseAngle(Number(b.latitude), Number(b.longitude))
-    );
+  const centerLat = points.reduce((acc, p) => acc + p.lat, 0) / points.length;
+  const centerLng = points.reduce((acc, p) => acc + p.lng, 0) / points.length;
+
+  const getClockwiseAngle = (lat: number, lng: number) =>
+    Math.atan2(lng - centerLng, lat - centerLat);
+
+  const sorted = points.slice().sort((a, b) => {
+    return getClockwiseAngle(a.lat, a.lng) - getClockwiseAngle(b.lat, b.lng);
   });
 
-  // Mulai loop dari Pos 3 (Start/Finish) bila tersedia
-  const startIdx = sorted.findIndex((cp) =>
-    cp.nama_pos.toLowerCase().startsWith('pos 3')
-  );
+  const startIdx = sorted.findIndex((p) => p.isStart);
   const rotated =
     startIdx > 0
       ? [...sorted.slice(startIdx), ...sorted.slice(0, startIdx)]
       : sorted;
 
-  const coords: [number, number][] = rotated.map((cp) => [
-    Number(cp.latitude),
-    Number(cp.longitude),
-  ]);
-
+  const coords: [number, number][] = rotated.map((p) => [p.lat, p.lng]);
   if (coords.length > 1) {
     coords.push([coords[0][0], coords[0][1]]);
   }
 
   return coords;
+}
+
+/**
+ * Menyusun garis penghubung khusus antar titik-titik biru Marshal yang sedang login.
+ */
+export function buildMarshalBluePolyline(
+  checkpoints: Checkpoint[],
+  volunteers?: Volunteer[]
+): [number, number][] {
+  const marshalPoints: { lat: number; lng: number }[] = [];
+
+  for (const cp of checkpoints || []) {
+    const lower = cp.nama_pos.toLowerCase();
+    const isMain =
+      lower.startsWith('pos 1') || lower.startsWith('pos 2') || lower.startsWith('pos 3');
+    if (!isMain) {
+      const lat = Number(cp.latitude);
+      const lng = Number(cp.longitude);
+      if (Number.isFinite(lat) && Number.isFinite(lng)) {
+        marshalPoints.push({ lat, lng });
+      }
+    }
+  }
+
+  if (volunteers && volunteers.length > 0) {
+    for (const v of volunteers) {
+      if (v.role === 'Marshal' && v.current_lat !== null && v.current_lng !== null) {
+        const vLat = Number(v.current_lat);
+        const vLng = Number(v.current_lng);
+        if (Number.isFinite(vLat) && Number.isFinite(vLng)) {
+          const exists = marshalPoints.some(
+            (p) => Math.abs(p.lat - vLat) < 0.00005 && Math.abs(p.lng - vLng) < 0.00005
+          );
+          if (!exists) {
+            marshalPoints.push({ lat: vLat, lng: vLng });
+          }
+        }
+      }
+    }
+  }
+
+  if (marshalPoints.length < 2) return [];
+
+  const centerLat =
+    marshalPoints.reduce((acc, p) => acc + p.lat, 0) / marshalPoints.length;
+  const centerLng =
+    marshalPoints.reduce((acc, p) => acc + p.lng, 0) / marshalPoints.length;
+
+  const sorted = marshalPoints
+    .slice()
+    .sort(
+      (a, b) =>
+        Math.atan2(a.lng - centerLng, a.lat - centerLat) -
+        Math.atan2(b.lng - centerLng, b.lat - centerLat)
+    );
+
+  return sorted.map((p) => [p.lat, p.lng]);
 }

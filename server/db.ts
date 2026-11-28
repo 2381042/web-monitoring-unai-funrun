@@ -208,6 +208,30 @@ export async function initDatabase(): Promise<void> {
       console.log(`[DB] Menghapus ${legacyIds.length} titik Simpang Marshal statis lama (kini dinamis saat Marshal login).`);
     }
 
+    // Jika ada relawan Marshal yang sudah pernah login dan memiliki koordinat GPS tetapi belum punya titik pos Marshal,
+    // buatkan titik pos biru Marshal otomatis berdasarkan koordinat login terakhirnya
+    const orphanMarshalsRes = await client.query(
+      `SELECT id, id_event, nama_relawan, current_lat, current_lng
+       FROM volunteers
+       WHERE role = 'Marshal' AND id_checkpoint IS NULL AND current_lat IS NOT NULL AND current_lng IS NOT NULL`
+    );
+    if (orphanMarshalsRes.rowCount && orphanMarshalsRes.rowCount > 0) {
+      for (const m of orphanMarshalsRes.rows) {
+        const cpName = `Pos Marshal - ${m.nama_relawan}`;
+        const insCp = await client.query(
+          `INSERT INTO checkpoints (id_event, nama_pos, kilometer, latitude, longitude, radius_checkin, radius_monitoring)
+           VALUES ($1, $2, 0, $3, $4, 100, 300)
+           RETURNING id`,
+          [m.id_event || eventId, cpName, Number(m.current_lat), Number(m.current_lng)]
+        );
+        await client.query(
+          `UPDATE volunteers SET id_checkpoint = $1 WHERE id = $2`,
+          [insCp.rows[0].id, m.id]
+        );
+      }
+      console.log(`[DB] Memulihkan ${orphanMarshalsRes.rowCount} titik pos biru Marshal dari data login Marshal.`);
+    }
+
     await client.query('COMMIT');
   } catch (error) {
     await client.query('ROLLBACK');
