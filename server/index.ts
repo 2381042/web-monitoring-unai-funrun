@@ -914,7 +914,7 @@ app.use('/api', (_req: Request, res: Response) => {
 // PENYAJIAN FRONTEND PRODUCTION (VITE BUILD ../client/dist & SPA FALLBACK)
 // ============================================================================
 
-function resolveClientDistPath(): string | null {
+function resolveClientDistPath(): string {
   const candidates = [
     path.resolve(__dirname, '../client/dist'),
     path.resolve(__dirname, '../../client/dist'),
@@ -926,26 +926,27 @@ function resolveClientDistPath(): string | null {
       return candidate;
     }
   }
-  return null;
+  return path.resolve(__dirname, '../../client/dist');
 }
 
-const clientDistPath = resolveClientDistPath();
-if (process.env.NODE_ENV === 'production' || clientDistPath) {
-  const staticDir = clientDistPath || path.resolve(__dirname, '../client/dist');
-  app.use(express.static(staticDir));
+const staticDir = resolveClientDistPath();
+console.log(`[Server] Menyajikan file statis frontend dari: ${staticDir}`);
+app.use(express.static(staticDir));
 
-  // SPA Fallback: arahkan seluruh rute non-API & non-Socket.IO (seperti /relawan dan /dashboard) ke index.html
-  app.get('*', (req: Request, res: Response, next: NextFunction) => {
-    if (req.path.startsWith('/api') || req.path.startsWith('/socket.io')) {
-      return next();
-    }
-    const indexHtmlPath = path.join(staticDir, 'index.html');
-    if (fs.existsSync(indexHtmlPath)) {
-      return res.sendFile(indexHtmlPath);
-    }
+// SPA Fallback: arahkan seluruh rute non-API & non-Socket.IO (seperti /, /relawan, dan /dashboard) ke index.html
+app.get('*', (req: Request, res: Response, next: NextFunction) => {
+  if (req.path.startsWith('/api') || req.path.startsWith('/socket.io')) {
     return next();
-  });
-}
+  }
+  const currentStaticDir = resolveClientDistPath();
+  const indexHtmlPath = path.join(currentStaticDir, 'index.html');
+  if (fs.existsSync(indexHtmlPath)) {
+    return res.sendFile(indexHtmlPath);
+  }
+  return res
+    .status(503)
+    .send('Frontend build (client/dist/index.html) belum tersedia. Pastikan npm run build telah dijalankan.');
+});
 
 // Penanganan error terakhir agar tidak pernah menjatuhkan proses
 app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
@@ -1018,40 +1019,47 @@ let staleCheckTimer: NodeJS.Timeout | null = null;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function initDatabaseWithRetry(maxAttempts = 10) {
+async function initDatabaseWithRetry(maxAttempts = 10): Promise<boolean> {
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       await initDatabase();
-      return;
+      return true;
     } catch (err) {
-      console.error(`[DB] Inisialisasi gagal (percobaan ${attempt}/${maxAttempts}): ${(err as Error).message}`);
-      if (attempt === maxAttempts) throw err;
-      await sleep(5000);
+      console.error(
+        `[DB] Inisialisasi database gagal (percobaan ${attempt}/${maxAttempts}): ${(err as Error).message}`
+      );
+      if (attempt < maxAttempts) {
+        await sleep(4000);
+      }
     }
   }
+  console.error(
+    '[DB] Gagal terhubung ke PostgreSQL setelah beberapa percobaan. Server HTTP tetap berjalan; periksa variabel environment DATABASE_URL Anda.'
+  );
+  return false;
 }
 
 export async function startServer() {
-  await initDatabaseWithRetry();
-
-  if (!staleCheckTimer) {
-    staleCheckTimer = setInterval(() => {
-      void checkStaleVolunteers();
-    }, STALE_CHECK_INTERVAL_MS);
-  }
-
   server.on('error', (err: NodeJS.ErrnoException) => {
     if (err.code === 'EADDRINUSE') {
       console.error(`[Server] Port ${PORT} sudah dipakai proses lain. Tutup proses tersebut lalu jalankan ulang.`);
     } else {
       console.error('[Server] Error HTTP server:', err);
     }
-    process.exit(1);
   });
 
-  server.listen(PORT, () => {
-    console.log(`[Server] Backend & Socket.IO berjalan di http://localhost:${PORT}`);
+  // Bind ke 0.0.0.0:PORT terlebih dahulu agar proxy Railway langsung mendapatkan respons (tidak timeout)
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`[Server] Backend & Socket.IO berjalan di http://0.0.0.0:${PORT}`);
   });
+
+  // Inisialisasi skema & seed database PostgreSQL (Neon.tech / lokal) tanpa mematikan proses HTTP jika DB lambat
+  const dbReady = await initDatabaseWithRetry();
+  if (dbReady && !staleCheckTimer) {
+    staleCheckTimer = setInterval(() => {
+      void checkStaleVolunteers();
+    }, STALE_CHECK_INTERVAL_MS);
+  }
 }
 
 let shuttingDown = false;

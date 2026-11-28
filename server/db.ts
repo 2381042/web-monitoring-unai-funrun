@@ -21,7 +21,13 @@ export function isLocalDatabaseUrl(connectionString: string): boolean {
 
 const isLocalDb = isLocalDatabaseUrl(DATABASE_URL);
 
-// Pool koneksi PostgreSQL yang otomatis mengaktifkan SSL saat menggunakan URL Cloud (Neon.tech / Render)
+if (!process.env.DATABASE_URL && process.env.NODE_ENV === 'production') {
+  console.warn(
+    '[DB] PERINGATAN: Environment variable DATABASE_URL belum diatur di production! Pastikan DATABASE_URL (Neon.tech) sudah ditambahkan di variabel environment Railway.'
+  );
+}
+
+// Pool koneksi PostgreSQL yang otomatis mengaktifkan SSL saat menggunakan URL Cloud (Neon.tech / Railway / Render)
 export const pool = new Pool({
   connectionString: DATABASE_URL,
   ssl: isLocalDb ? false : { rejectUnauthorized: false },
