@@ -351,13 +351,30 @@ app.get('/api/init', async (_req: Request, res: Response) => {
     const activeEvent = await getActiveEvent(null);
     const eventId: number | undefined = activeEvent ? activeEvent.id : undefined;
 
-    const [checkpointsRes, volunteers, incidents] = await Promise.all([
+    const [checkpointsRes, volunteers, incidents, logsSummaryRes] = await Promise.all([
       eventId
         ? pool.query('SELECT * FROM checkpoints WHERE id_event = $1 ORDER BY id ASC', [eventId])
         : pool.query('SELECT * FROM checkpoints ORDER BY id ASC'),
       getAllEnrichedVolunteers(eventId),
       getAllEnrichedIncidents(eventId),
+      pool.query(
+        `SELECT
+           COUNT(*)::int AS total_logs,
+           COUNT(*) FILTER (WHERE status_lokasi = 'Unknown')::int AS unknown_logs,
+           COALESCE(AVG(NULLIF(accuracy_meter, 0)), 0)::float AS avg_accuracy_meter
+         FROM location_logs`
+      ),
     ]);
+
+    const logRow = logsSummaryRes.rows[0] || {
+      total_logs: 0,
+      unknown_logs: 0,
+      avg_accuracy_meter: 0,
+    };
+    const totalLogs = Number(logRow.total_logs) || 0;
+    const unknownLogs = Number(logRow.unknown_logs) || 0;
+    const proporsiUnknownPersen =
+      totalLogs > 0 ? Number(((unknownLogs / totalLogs) * 100).toFixed(2)) : 0;
 
     return res.json({
       success: true,
@@ -365,6 +382,12 @@ app.get('/api/init', async (_req: Request, res: Response) => {
       checkpoints: checkpointsRes.rows,
       volunteers,
       incidents,
+      evaluation_metrics: {
+        total_logs: totalLogs,
+        unknown_logs: unknownLogs,
+        proporsi_unknown_persen: proporsiUnknownPersen,
+        avg_accuracy_meter: Number(Number(logRow.avg_accuracy_meter || 0).toFixed(1)),
+      },
       server_time: Date.now(),
     });
   } catch (error) {
@@ -407,13 +430,14 @@ app.put('/api/checkpoints/:id', async (req: Request, res: Response) => {
 });
 
 /**
- * 4. POST /api/volunteers/checkin (UC-01, UC-02, UC-03)
+ * 4. POST /api/volunteers/checkin (UC-01, UC-02, UC-03 — Sesuai Subbab 2.2.B, 2.3.A.2, & Tabel 2 BB-02/BB-03)
  * - Validasi PIN acara seragam (202601), filter akurasi coords.accuracy <= 50 m.
- * - Water Station / Medis Pos: memilih Pos Utama (Pos 1, 2, 3), Active jika d <= radius_checkin (50 m).
- * - Marshal: membuat/menetapkan titik pos Marshal sendiri secara dinamis berdasarkan koordinat GPS saat login/check-in
- *   (radius_checkin = 100 m, radius_monitoring = 300 m).
- * - Pacer / Tim Medis Mobile: Active (Mobile), id_checkpoint = NULL.
- * - Nama yang sama pada event yang sama diperbarui (bukan diduplikasi) secara atomik.
+ * - Petugas Pos Utama (Water Station / Medis Pos): memilih Pos Utama (Pos 1, 2, 3), diterima menjadi Active
+ *   dan mencatat check_in_time = NOW() hanya jika jarak Haversine d <= 50 m (radius_checkin = 50).
+ * - Petugas Persimpangan (Marshal): memilih titik Simpang Marshal (Simpang Marshal 1..5), diterima menjadi Active
+ *   dan mencatat check_in_time = NOW() hanya jika jarak Haversine d <= 30 m (radius_checkin = 30).
+ * - Relawan Bergerak (Pacer / Tim Medis Mobile): langsung mencatat check_in_time = NOW(), id_checkpoint = NULL,
+ *   dan status_lokasi = 'Active (Mobile)' tanpa batas radius pos statis.
  */
 app.post('/api/volunteers/checkin', async (req: Request, res: Response) => {
   try {
@@ -438,7 +462,7 @@ app.post('/api/volunteers/checkin', async (req: Request, res: Response) => {
       throw new ValidationError('Kode PIN Acara tidak valid. Gunakan PIN acara seragam 202601.', 401);
     }
 
-    // Filter akurasi sensor (wajib ada & valid)
+    // Filter akurasi sensor (coords.accuracy <= 50 m)
     const accValue = parseAccuracy(body.accuracy_meter ?? body.accuracy);
     if (accValue === null) {
       throw new ValidationError('Nilai akurasi GPS (coords.accuracy) tidak terbaca atau tidak valid. Aktifkan GPS lalu coba lagi.');
@@ -452,39 +476,22 @@ app.post('/api/volunteers/checkin', async (req: Request, res: Response) => {
     }
 
     const isMobileRole = MOBILE_ROLES.includes(role);
-    const isMarshalRole = role === 'Marshal';
     const latInput = parseLatitude(body.latitude);
     const lngInput = parseLongitude(body.longitude);
-
-    // Nama/label titik pos opsional yang diinput Marshal saat check-in
-    const rawMarshalPostLabel = cleanText(body.nama_pos_marshal ?? body.nama_pos, 100);
-    const marshalPostName = rawMarshalPostLabel
-      ? rawMarshalPostLabel.toLowerCase().includes('marshal')
-        ? rawMarshalPostLabel
-        : `Marshal: ${rawMarshalPostLabel}`
-      : `Pos Marshal - ${namaRelawan}`;
 
     let checkpointId: number | null = null;
     let checkpointName: string | null = null;
     let distanceMeters: number | null = null;
     let maxCheckinRadius: number | null = null;
 
-    if (isMarshalRole) {
-      if (latInput === null || lngInput === null) {
-        throw new ValidationError('Koordinat GPS wajib valid (latitude -90..90, longitude -180..180) untuk menetapkan titik pos Marshal.');
-      }
-      // Marshal membuat/menetapkan titik posnya sendiri di lokasi GPS saat check-in (jarak d = 0 m <= 100 m)
-      distanceMeters = 0;
-      maxCheckinRadius = 100;
-      checkpointName = marshalPostName;
-    } else if (!isMobileRole) {
-      // Water Station & Medis Pos: validasi terhadap Pos Utama yang dipilih
+    if (!isMobileRole) {
+      // UC-02: Validasi Geofencing Berdiferensiasi Peran (Pos Utama <= 50 m; Marshal <= 30 m)
       if (latInput === null || lngInput === null) {
         throw new ValidationError('Koordinat GPS wajib valid (latitude -90..90, longitude -180..180) untuk validasi Geofencing.');
       }
       const requestedCheckpointId = parsePositiveInt(body.id_checkpoint);
       if (!requestedCheckpointId) {
-        throw new ValidationError('Titik Pos Tugas wajib dipilih untuk peran Water Station / Medis Pos.');
+        throw new ValidationError('Titik Pos Tugas wajib dipilih untuk peran Relawan Pos Statis / Marshal.');
       }
       const cpRes = await pool.query('SELECT * FROM checkpoints WHERE id = $1 AND id_event = $2 LIMIT 1', [
         requestedCheckpointId,
@@ -493,13 +500,22 @@ app.post('/api/volunteers/checkin', async (req: Request, res: Response) => {
       const checkpoint = cpRes.rows[0];
       if (!checkpoint) throw new ValidationError('Titik Pos Tugas (Checkpoint) tidak ditemukan.', 404);
 
+      const isMarshalPoint = Number(checkpoint.radius_checkin) <= 30 || /marshal/i.test(String(checkpoint.nama_pos));
+      if (role === 'Marshal' && !isMarshalPoint) {
+        throw new ValidationError('Peran Marshal wajib memilih titik Simpang Marshal (Radius Check-In <= 30 m).');
+      }
+      if (role !== 'Marshal' && isMarshalPoint) {
+        throw new ValidationError('Peran Water Station / Medis Pos wajib memilih Pos Utama (Pos 1, Pos 2, atau Pos 3 — Radius Check-In <= 50 m).');
+      }
+
       distanceMeters = calculateHaversineDistance(
         latInput,
         lngInput,
         Number(checkpoint.latitude),
         Number(checkpoint.longitude)
       );
-      maxCheckinRadius = Number(checkpoint.radius_checkin) || 50;
+      // Pos Utama <= 50 m; Marshal <= 30 m (sesuai Gambar 1 UC-02 & Subbab 2.2.B)
+      maxCheckinRadius = role === 'Marshal' ? 30 : 50;
 
       if (distanceMeters > maxCheckinRadius) {
         throw new ValidationError(
@@ -522,63 +538,17 @@ app.post('/api/volunteers/checkin', async (req: Request, res: Response) => {
     const statusLokasi = isMobileRole ? 'Active (Mobile)' : 'Active';
     const roundedDistance = distanceMeters === null ? null : round2(distanceMeters);
 
-    let createdOrUpdatedMarshalCheckpoint: Record<string, unknown> | null = null;
-
     // Transaksi atomik + advisory lock per nama agar double-click / check-in bersamaan tidak membuat baris ganda
     const volunteerId = await withTransaction(async (client) => {
       await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
         `volunteer:${activeEvent.id}:${namaRelawan.toLowerCase()}`,
       ]);
       const existing = await client.query(
-        `SELECT id, id_checkpoint FROM volunteers
+        `SELECT id FROM volunteers
          WHERE id_event = $1 AND LOWER(nama_relawan) = LOWER($2) AND role <> $3
          ORDER BY id ASC LIMIT 1`,
         [activeEvent.id, namaRelawan, COORDINATOR_ROLE]
       );
-
-      // Jika peran adalah Marshal, buat atau perbarui titik checkpoint dinamis milik Marshal ini
-      if (isMarshalRole) {
-        const marshalRadiusCheckin = 100;
-        const marshalRadiusMonitoring = 300;
-        let existingMarshalCpId: number | null = null;
-
-        if (existing.rows[0]?.id_checkpoint) {
-          const checkCpRes = await client.query(
-            `SELECT id, nama_pos FROM checkpoints WHERE id = $1 AND nama_pos NOT LIKE 'Pos 1%' AND nama_pos NOT LIKE 'Pos 2%' AND nama_pos NOT LIKE 'Pos 3%' LIMIT 1`,
-            [existing.rows[0].id_checkpoint]
-          );
-          if (checkCpRes.rows[0]) {
-            existingMarshalCpId = checkCpRes.rows[0].id;
-          }
-        }
-
-        if (existingMarshalCpId) {
-          const updatedCpRes = await client.query(
-            `UPDATE checkpoints
-             SET nama_pos = $1,
-                 latitude = $2,
-                 longitude = $3,
-                 radius_checkin = $4,
-                 radius_monitoring = $5
-             WHERE id = $6
-             RETURNING *`,
-            [marshalPostName, finalLat, finalLng, marshalRadiusCheckin, marshalRadiusMonitoring, existingMarshalCpId]
-          );
-          createdOrUpdatedMarshalCheckpoint = updatedCpRes.rows[0];
-          checkpointId = existingMarshalCpId;
-        } else {
-          const insertedCpRes = await client.query(
-            `INSERT INTO checkpoints (
-               id_event, nama_pos, kilometer, latitude, longitude, radius_checkin, radius_monitoring
-             )
-             VALUES ($1, $2, 0, $3, $4, $5, $6)
-             RETURNING *`,
-            [activeEvent.id, marshalPostName, finalLat, finalLng, marshalRadiusCheckin, marshalRadiusMonitoring]
-          );
-          createdOrUpdatedMarshalCheckpoint = insertedCpRes.rows[0];
-          checkpointId = insertedCpRes.rows[0].id;
-        }
-      }
 
       let id: number;
       if (existing.rows[0]) {
@@ -615,10 +585,6 @@ app.post('/api/volunteers/checkin', async (req: Request, res: Response) => {
       return id;
     });
 
-    if (createdOrUpdatedMarshalCheckpoint) {
-      io.emit('checkpoint_updated', createdOrUpdatedMarshalCheckpoint);
-    }
-
     const enrichedVolunteer = await getEnrichedVolunteer(volunteerId);
     io.emit('volunteer_updated', enrichedVolunteer);
 
@@ -626,11 +592,8 @@ app.post('/api/volunteers/checkin', async (req: Request, res: Response) => {
       success: true,
       message: isMobileRole
         ? 'Check-In Kesiapan Tugas berhasil! Status Anda kini Active (Mobile).'
-        : isMarshalRole
-        ? `Titik pos "${checkpointName}" berhasil ditetapkan pada lokasi GPS Anda (${finalLat.toFixed(5)}, ${finalLng.toFixed(5)}). Radius pemantauan Marshal <= 300 m. Status: Active.`
         : `Check-In Geofencing berhasil di ${checkpointName} (Jarak: ${(distanceMeters as number).toFixed(1)} m <= ${maxCheckinRadius} m). Status: Active.`,
       volunteer: enrichedVolunteer,
-      checkpoint: createdOrUpdatedMarshalCheckpoint,
       jarak_ke_pos_meter: roundedDistance,
       accuracy_meter: accValue,
     });
@@ -682,11 +645,12 @@ app.post('/api/volunteers/poll', async (req: Request, res: Response) => {
       if (isMobileRole) {
         nextStatus = 'Active (Mobile)';
       } else if (currentVol.id_checkpoint) {
+        // UC-04 & Gambar 2 Activity Diagram: radius_monitoring = 100 m (Pos Utama) / 50 m (Marshal)
         const radiusMonitoring =
           currentVol.radius_monitoring !== null && currentVol.radius_monitoring !== undefined
             ? Number(currentVol.radius_monitoring)
             : currentVol.role === 'Marshal'
-            ? 300
+            ? 50
             : 100;
         nextStatus = distanceToPost !== null && distanceToPost <= radiusMonitoring ? 'Active' : 'Out of Area';
       }

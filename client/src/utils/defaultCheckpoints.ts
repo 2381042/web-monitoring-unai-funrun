@@ -1,6 +1,7 @@
 import { Checkpoint, Volunteer } from '../types';
 
 export const DEFAULT_CHECKPOINTS: Checkpoint[] = [
+  // 3 Pos Utama (Water Station dan Medis Pos): radius_checkin = 50 m, radius_monitoring = 100 m
   {
     id: 1,
     id_event: 1,
@@ -31,129 +32,118 @@ export const DEFAULT_CHECKPOINTS: Checkpoint[] = [
     radius_checkin: 50,
     radius_monitoring: 100,
   },
+  // 5 Titik Persimpangan Marshal: radius_checkin = 30 m, radius_monitoring = 50 m
+  {
+    id: 4,
+    id_event: 1,
+    nama_pos: 'Simpang Marshal 1 (KM 1,20)',
+    kilometer: 1.2,
+    latitude: -6.804189,
+    longitude: 107.588176,
+    radius_checkin: 30,
+    radius_monitoring: 50,
+  },
+  {
+    id: 5,
+    id_event: 1,
+    nama_pos: 'Simpang Marshal 2 (KM 2,50)',
+    kilometer: 2.5,
+    latitude: -6.818847,
+    longitude: 107.586691,
+    radius_checkin: 30,
+    radius_monitoring: 50,
+  },
+  {
+    id: 6,
+    id_event: 1,
+    nama_pos: 'Simpang Marshal 3 (KM 4,10)',
+    kilometer: 4.1,
+    latitude: -6.818416,
+    longitude: 107.585828,
+    radius_checkin: 30,
+    radius_monitoring: 50,
+  },
+  {
+    id: 7,
+    id_event: 1,
+    nama_pos: 'Simpang Marshal 4 (KM 6,10)',
+    kilometer: 6.1,
+    latitude: -6.821511,
+    longitude: 107.580966,
+    radius_checkin: 30,
+    radius_monitoring: 50,
+  },
+  {
+    id: 8,
+    id_event: 1,
+    nama_pos: 'Simpang Marshal 5 (KM 6,80)',
+    kilometer: 6.8,
+    latitude: -6.820536,
+    longitude: 107.578028,
+    radius_checkin: 30,
+    radius_monitoring: 50,
+  },
 ];
 
 /**
- * Menyusun garis rute (<Polyline />) secara dinamis yang menyambungkan seluruh titik Pos Utama (hijau)
- * dan seluruh titik biru Marshal yang sudah login (baik dari tabel checkpoints maupun posisi aktif Marshal),
- * dimulai dari Pos 3 (Start/Finish) memutar searah jarum jam dan kembali ke Pos 3.
+ * Menyusun garis rute (<Polyline />) 7,2 km UNAI Fun Run mengikuti urutan lintasan:
+ * Pos 3 (Start) -> Simpang Marshal 1 -> Pos 1 -> Simpang Marshal 2 -> Simpang Marshal 3 ->
+ * Simpang Marshal 4 -> Simpang Marshal 5 -> Pos 2 -> Pos 3 (Finish).
  */
 export function buildOrderedRoutePolyline(
   checkpoints: Checkpoint[],
-  volunteers?: Volunteer[]
+  _volunteers?: Volunteer[]
 ): [number, number][] {
-  const points: { lat: number; lng: number; isStart: boolean }[] = [];
+  if (!checkpoints || checkpoints.length === 0) return [];
 
-  for (const cp of checkpoints || []) {
-    const lat = Number(cp.latitude);
-    const lng = Number(cp.longitude);
-    if (Number.isFinite(lat) && Number.isFinite(lng)) {
-      points.push({
-        lat,
-        lng,
-        isStart: cp.nama_pos.toLowerCase().startsWith('pos 3'),
-      });
+  const routeOrderPrefixes = [
+    'Pos 3',
+    'Simpang Marshal 1',
+    'Pos 1',
+    'Simpang Marshal 2',
+    'Simpang Marshal 3',
+    'Simpang Marshal 4',
+    'Simpang Marshal 5',
+    'Pos 2',
+    'Pos 3',
+  ];
+
+  const orderedCoords: [number, number][] = [];
+  for (const prefix of routeOrderPrefixes) {
+    const matched = checkpoints.find((cp) =>
+      cp.nama_pos.toLowerCase().startsWith(prefix.toLowerCase())
+    );
+    if (matched) {
+      orderedCoords.push([Number(matched.latitude), Number(matched.longitude)]);
     }
   }
 
-  // Sertakan juga titik koordinat Marshal yang sedang login jika belum terwakili di daftar checkpoints
-  if (volunteers && volunteers.length > 0) {
-    for (const v of volunteers) {
-      if (v.role === 'Marshal' && v.current_lat !== null && v.current_lng !== null) {
-        const vLat = Number(v.current_lat);
-        const vLng = Number(v.current_lng);
-        if (Number.isFinite(vLat) && Number.isFinite(vLng)) {
-          const alreadyExists = points.some(
-            (p) => Math.abs(p.lat - vLat) < 0.00005 && Math.abs(p.lng - vLng) < 0.00005
-          );
-          if (!alreadyExists) {
-            points.push({ lat: vLat, lng: vLng, isStart: false });
-          }
-        }
-      }
-    }
-  }
-
-  if (points.length === 0) return [];
-  if (points.length === 1) return [[points[0].lat, points[0].lng]];
-
-  const centerLat = points.reduce((acc, p) => acc + p.lat, 0) / points.length;
-  const centerLng = points.reduce((acc, p) => acc + p.lng, 0) / points.length;
-
-  const getClockwiseAngle = (lat: number, lng: number) =>
-    Math.atan2(lng - centerLng, lat - centerLat);
-
-  const sorted = points.slice().sort((a, b) => {
-    return getClockwiseAngle(a.lat, a.lng) - getClockwiseAngle(b.lat, b.lng);
-  });
-
-  const startIdx = sorted.findIndex((p) => p.isStart);
-  const rotated =
-    startIdx > 0
-      ? [...sorted.slice(startIdx), ...sorted.slice(0, startIdx)]
-      : sorted;
-
-  const coords: [number, number][] = rotated.map((p) => [p.lat, p.lng]);
-  if (coords.length > 1) {
-    coords.push([coords[0][0], coords[0][1]]);
-  }
-
-  return coords;
+  return orderedCoords;
 }
 
 /**
- * Menyusun garis penghubung khusus antar titik-titik biru Marshal yang sedang login.
+ * Menyusun garis penghubung titik-titik biru Simpang Marshal 1 s/d Simpang Marshal 5.
  */
 export function buildMarshalBluePolyline(
   checkpoints: Checkpoint[],
-  volunteers?: Volunteer[]
+  _volunteers?: Volunteer[]
 ): [number, number][] {
-  const marshalPoints: { lat: number; lng: number }[] = [];
-
-  for (const cp of checkpoints || []) {
-    const lower = cp.nama_pos.toLowerCase();
-    const isMain =
-      lower.startsWith('pos 1') || lower.startsWith('pos 2') || lower.startsWith('pos 3');
-    if (!isMain) {
-      const lat = Number(cp.latitude);
-      const lng = Number(cp.longitude);
-      if (Number.isFinite(lat) && Number.isFinite(lng)) {
-        marshalPoints.push({ lat, lng });
-      }
-    }
-  }
-
-  if (volunteers && volunteers.length > 0) {
-    for (const v of volunteers) {
-      if (v.role === 'Marshal' && v.current_lat !== null && v.current_lng !== null) {
-        const vLat = Number(v.current_lat);
-        const vLng = Number(v.current_lng);
-        if (Number.isFinite(vLat) && Number.isFinite(vLng)) {
-          const exists = marshalPoints.some(
-            (p) => Math.abs(p.lat - vLat) < 0.00005 && Math.abs(p.lng - vLng) < 0.00005
-          );
-          if (!exists) {
-            marshalPoints.push({ lat: vLat, lng: vLng });
-          }
-        }
-      }
-    }
-  }
-
-  if (marshalPoints.length < 2) return [];
-
-  const centerLat =
-    marshalPoints.reduce((acc, p) => acc + p.lat, 0) / marshalPoints.length;
-  const centerLng =
-    marshalPoints.reduce((acc, p) => acc + p.lng, 0) / marshalPoints.length;
-
-  const sorted = marshalPoints
-    .slice()
-    .sort(
-      (a, b) =>
-        Math.atan2(a.lng - centerLng, a.lat - centerLat) -
-        Math.atan2(b.lng - centerLng, b.lat - centerLat)
+  if (!checkpoints || checkpoints.length === 0) return [];
+  const marshalPrefixes = [
+    'Simpang Marshal 1',
+    'Simpang Marshal 2',
+    'Simpang Marshal 3',
+    'Simpang Marshal 4',
+    'Simpang Marshal 5',
+  ];
+  const coords: [number, number][] = [];
+  for (const prefix of marshalPrefixes) {
+    const matched = checkpoints.find((cp) =>
+      cp.nama_pos.toLowerCase().startsWith(prefix.toLowerCase())
     );
-
-  return sorted.map((p) => [p.lat, p.lng]);
+    if (matched) {
+      coords.push([Number(matched.latitude), Number(matched.longitude)]);
+    }
+  }
+  return coords;
 }

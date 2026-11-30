@@ -107,7 +107,6 @@ export default function VolunteerPortal() {
   const [namaRelawan, setNamaRelawan] = useState<string>('');
   const [selectedRole, setSelectedRole] = useState<VolunteerRole>('Water Station');
   const [selectedCheckpointId, setSelectedCheckpointId] = useState<number | ''>('');
-  const [namaPosMarshal, setNamaPosMarshal] = useState<string>('');
   const [pinAcara, setPinAcara] = useState<string>(DEFAULT_UNIFORM_PIN);
   const [isCheckingIn, setIsCheckingIn] = useState<boolean>(false);
 
@@ -178,7 +177,7 @@ export default function VolunteerPortal() {
     myLatestIncidentIdRef.current = myLatestIncidentId;
   }, [myLatestIncidentId]);
 
-  // Filter otomatis Dropdown Titik Pos Tugas untuk Water Station & Medis Pos (Pos 1, Pos 2, Pos 3)
+  // Filter otomatis Dropdown Titik Pos Tugas sesuai Kategori Peran (3 Pos Utama vs 5 Simpang Marshal)
   const filteredCheckpoints = useMemo(() => {
     if (selectedRole === 'Water Station' || selectedRole === 'Medis Pos') {
       return checkpoints.filter(
@@ -189,16 +188,23 @@ export default function VolunteerPortal() {
           cp.radius_checkin === 50
       );
     }
+    if (selectedRole === 'Marshal') {
+      return checkpoints.filter(
+        (cp) =>
+          cp.nama_pos.toLowerCase().includes('marshal') ||
+          cp.nama_pos.toLowerCase().includes('simpang') ||
+          cp.radius_checkin === 30
+      );
+    }
     return [];
   }, [checkpoints, selectedRole]);
 
   const isMobileRoleSelected =
     selectedRole === 'Pacer' || selectedRole === 'Tim Medis Mobile';
-  const isMarshalRoleSelected = selectedRole === 'Marshal';
 
   // Otomatis sesuaikan pilihan default pos saat berganti peran
   useEffect(() => {
-    if (isMobileRoleSelected || isMarshalRoleSelected) {
+    if (isMobileRoleSelected) {
       setSelectedCheckpointId('');
     } else if (filteredCheckpoints.length > 0) {
       const exists = filteredCheckpoints.some((cp) => cp.id === Number(selectedCheckpointId));
@@ -206,7 +212,7 @@ export default function VolunteerPortal() {
         setSelectedCheckpointId(filteredCheckpoints[0].id);
       }
     }
-  }, [selectedRole, filteredCheckpoints, isMobileRoleSelected, isMarshalRoleSelected, selectedCheckpointId]);
+  }, [selectedRole, filteredCheckpoints, isMobileRoleSelected, selectedCheckpointId]);
 
   // Ambil data awal dari /api/init
   const fetchInitData = useCallback(async () => {
@@ -313,8 +319,8 @@ export default function VolunteerPortal() {
                 }
                 if (gpsSimulationMode === 'outside_post') {
                   return resolve({
-                    latitude: refLat + 0.0028,
-                    longitude: refLng + 0.0018,
+                    latitude: refLat + 0.0014,
+                    longitude: refLng + 0.001,
                     accuracy: 15.0,
                   });
                 }
@@ -346,8 +352,8 @@ export default function VolunteerPortal() {
                 }
                 if (gpsSimulationMode === 'outside_post') {
                   return resolve({
-                    latitude: refLat + 0.0028,
-                    longitude: refLng + 0.0018,
+                    latitude: refLat + 0.0014,
+                    longitude: refLng + 0.001,
                     accuracy: 15.0,
                   });
                 }
@@ -577,12 +583,11 @@ export default function VolunteerPortal() {
 
     const effectivePin = pinAcara.trim() || DEFAULT_UNIFORM_PIN;
 
-    const targetCheckpoint =
-      !isMobileRoleSelected && !isMarshalRoleSelected
-        ? checkpoints.find((cp) => cp.id === Number(selectedCheckpointId)) || null
-        : null;
+    const targetCheckpoint = !isMobileRoleSelected
+      ? checkpoints.find((cp) => cp.id === Number(selectedCheckpointId)) || null
+      : null;
 
-    if (!isMobileRoleSelected && !isMarshalRoleSelected && !targetCheckpoint) {
+    if (!isMobileRoleSelected && !targetCheckpoint) {
       window.alert('Silakan pilih Titik Pos Tugas terlebih dahulu.');
       return;
     }
@@ -594,7 +599,7 @@ export default function VolunteerPortal() {
       const coords = await acquireGpsCoordinates(targetCheckpoint);
       const clientAccuracy = Number(coords.accuracy.toFixed(1));
 
-      let clientHaversineMeters: number | null = isMarshalRoleSelected ? 0 : null;
+      let clientHaversineMeters: number | null = null;
       if (targetCheckpoint) {
         clientHaversineMeters = Number(
           calculateHaversineDistance(
@@ -612,9 +617,7 @@ export default function VolunteerPortal() {
         body: JSON.stringify({
           nama_relawan: sanitizedName,
           role: selectedRole,
-          id_checkpoint:
-            isMobileRoleSelected || isMarshalRoleSelected ? null : Number(selectedCheckpointId),
-          nama_pos_marshal: isMarshalRoleSelected ? namaPosMarshal.trim() || undefined : undefined,
+          id_checkpoint: isMobileRoleSelected ? null : Number(selectedCheckpointId),
           pin_acara: effectivePin,
           latitude: coords.latitude,
           longitude: coords.longitude,
@@ -1150,81 +1153,54 @@ export default function VolunteerPortal() {
                     <option key={role} value={role}>
                       {role}{' '}
                       {role === 'Water Station' || role === 'Medis Pos'
-                        ? '(Pos Utama - Radius Check-In <= 50m)'
+                        ? '(Pos Utama - Check-In <= 50m / Pantau <= 100m)'
                         : role === 'Marshal'
-                        ? '(Tetapkan Titik Pos Sendiri via GPS Saat Check-In)'
-                        : '(Relawan Bergerak / Mobile)'}
+                        ? '(Simpang Marshal - Check-In <= 30m / Pantau <= 50m)'
+                        : '(Relawan Bergerak / Active Mobile)'}
                     </option>
                   ))}
                 </select>
               </div>
 
-              {/* 3. Titik Pos Tugas (Dinamis untuk Marshal, Dropdown 3 Pos Utama untuk WS/Medis Pos, Disabled untuk Mobile) */}
+              {/* 3. Dropdown Titik Pos Tugas (3 Pos Utama untuk WS/Medis Pos, 5 Simpang untuk Marshal, Disabled untuk Mobile) */}
               <div>
                 <label className={`block text-xs font-semibold mb-1.5 ${labelTextClass}`}>
-                  {isMarshalRoleSelected
-                    ? 'Nama / Label Titik Pos Marshal (Dibuat dari GPS Anda Saat Ini)'
-                    : 'Titik Pos Tugas'}
+                  Titik Pos Tugas
                 </label>
-                {isMarshalRoleSelected ? (
-                  <>
-                    <input
-                      type="text"
-                      value={namaPosMarshal}
-                      onChange={(e) => setNamaPosMarshal(e.target.value)}
-                      placeholder={
-                        namaRelawan.trim()
-                          ? `Otomatis: Pos Marshal - ${namaRelawan.trim()} (Atau ketik nama simpang)`
-                          : 'Contoh: Simpang Gerbang Barat (Opsional, otomatis jika kosong)'
-                      }
-                      className={`w-full rounded-lg border px-3.5 py-2.5 text-sm focus:outline-none ${inputBgClass}`}
-                    />
-                    <p
-                      className={`text-[11px] mt-1.5 rounded-lg border px-2.5 py-1.5 ${
-                        isDark
-                          ? 'bg-blue-950/50 border-blue-700/50 text-blue-200'
-                          : 'bg-blue-50 border-blue-200 text-blue-800'
-                      }`}
-                    >
-                      Titik pos Marshal Anda akan <strong>otomatis dibuat pada koordinat GPS Anda saat menekan tombol Check-In</strong> dan langsung muncul di peta Dashboard Koordinator (Radius Check-In 100 m / Pemantauan 300 m).
-                    </p>
-                  </>
-                ) : (
-                  <>
-                    <select
-                      value={isMobileRoleSelected ? '' : selectedCheckpointId}
-                      onChange={(e) =>
-                        setSelectedCheckpointId(e.target.value ? Number(e.target.value) : '')
-                      }
-                      disabled={isMobileRoleSelected}
-                      className={`w-full rounded-lg border px-3.5 py-2.5 text-sm focus:outline-none ${
-                        isMobileRoleSelected
-                          ? isDark
-                            ? 'bg-slate-900/40 border-slate-800 text-slate-500 cursor-not-allowed'
-                            : 'bg-slate-100 border-slate-300 text-slate-400 cursor-not-allowed'
-                          : inputBgClass
-                      }`}
-                    >
-                      {isMobileRoleSelected ? (
-                        <option value="">
-                          Tidak memerlukan pos statis (Relawan Bergerak: {selectedRole})
-                        </option>
-                      ) : (
-                        filteredCheckpoints.map((cp) => (
-                          <option key={cp.id} value={cp.id}>
-                            {cp.nama_pos} — Radius Check-In &le; {cp.radius_checkin}m / Pantau &le;{' '}
-                            {cp.radius_monitoring}m
-                          </option>
-                        ))
-                      )}
-                    </select>
-                    <p className={`text-[11px] mt-1 ${mutedTextClass}`}>
-                      {selectedRole === 'Water Station' || selectedRole === 'Medis Pos'
-                        ? 'Menampilkan 3 Pos Utama (Water Station & Medis Pos: Check-In <= 50 m).'
-                        : 'Peran bergerak langsung mengaktifkan status Active (Mobile) tanpa batas radius pos statis.'}
-                    </p>
-                  </>
-                )}
+                <select
+                  value={isMobileRoleSelected ? '' : selectedCheckpointId}
+                  onChange={(e) =>
+                    setSelectedCheckpointId(e.target.value ? Number(e.target.value) : '')
+                  }
+                  disabled={isMobileRoleSelected}
+                  className={`w-full rounded-lg border px-3.5 py-2.5 text-sm focus:outline-none ${
+                    isMobileRoleSelected
+                      ? isDark
+                        ? 'bg-slate-900/40 border-slate-800 text-slate-500 cursor-not-allowed'
+                        : 'bg-slate-100 border-slate-300 text-slate-400 cursor-not-allowed'
+                      : inputBgClass
+                  }`}
+                >
+                  {isMobileRoleSelected ? (
+                    <option value="">
+                      Tidak memerlukan pos statis (Relawan Bergerak: {selectedRole})
+                    </option>
+                  ) : (
+                    filteredCheckpoints.map((cp) => (
+                      <option key={cp.id} value={cp.id}>
+                        {cp.nama_pos} — Radius Check-In &le; {cp.radius_checkin}m / Pantau &le;{' '}
+                        {cp.radius_monitoring}m
+                      </option>
+                    ))
+                  )}
+                </select>
+                <p className={`text-[11px] mt-1 ${mutedTextClass}`}>
+                  {selectedRole === 'Water Station' || selectedRole === 'Medis Pos'
+                    ? 'Menampilkan 3 Pos Utama (Water Station & Medis Pos: Check-In <= 50 m / Monitoring <= 100 m).'
+                    : selectedRole === 'Marshal'
+                    ? 'Menampilkan 5 Titik Persimpangan Marshal (Check-In <= 30 m / Monitoring <= 50 m).'
+                    : 'Peran bergerak langsung mengaktifkan status Active (Mobile) tanpa batas radius pos statis.'}
+                </p>
               </div>
 
               {/* 4. Input Kode PIN Acara (6 Digit - Terisi Otomatis '202601') */}
